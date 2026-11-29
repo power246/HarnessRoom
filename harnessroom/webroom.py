@@ -68,6 +68,12 @@ class WebRoom:
             return self.bridge.create_room(args['name'], args.get('goal', ''), args['owner'], self.project())
         room = args['room']
         owner = self.scope(room)
+        if name == 'stop':
+            target = args.get('target')
+            if args.get('task'):
+                with self.bridge.connection() as db:
+                    target = self.bridge._task(db, room, args['task'])['target']
+            return self.bridge.interrupt(room, target, USER, args['request'])
         if name == 'snapshot':
             return self.snapshot(room, args.get('before'), args.get('after'), args.get('visible_from'))
         if name == 'relations':
@@ -140,7 +146,8 @@ class WebRoom:
             first = int(visible_from) if visible_from is not None else (
                 messages[0]['sequence'] if messages else after or 0)
             states = [dict(r) for r in db.execute("""SELECT d.message,d.target,d.status,d.error,
-                w.message IS NOT NULL AS web_input,w.reply,w.error AS reply_error FROM deliveries d JOIN messages m ON m.id=d.message
+                g.stopped,w.message IS NOT NULL AS web_input,w.reply,w.error AS reply_error FROM deliveries d JOIN messages m ON m.id=d.message
+                LEFT JOIN generation_receipts g USING(message,target)
                 LEFT JOIN web_turns w USING(message,target) WHERE m.room=? AND m.sequence>=?""", (room, first))]
             return dict(members=members, tasks=tasks, messages=messages, more=len(rows) > 50, states=states)
 
@@ -202,6 +209,7 @@ class WebRoom:
             row = db.execute("""SELECT w.*,m.room,m.body,b.project FROM web_turns w
                 JOIN messages m ON m.id=w.message JOIN members b ON b.room=m.room AND b.address=w.target
                 WHERE w.cursor IS NOT NULL AND w.reply IS NULL AND w.error IS NULL AND w.checked<?
+                AND NOT EXISTS (SELECT 1 FROM generation_receipts g WHERE g.message=w.message AND g.target=w.target AND g.stopped=1)
                 ORDER BY w.checked LIMIT 1""", (time.time()-1,)).fetchone()
         if not row:
             return False
@@ -218,11 +226,14 @@ class WebRoom:
             error = str(exc)
         with self.bridge.connection(write=True) as db:
             reply = None
+            if db.execute("SELECT 1 FROM generation_receipts WHERE message=? AND target=? AND stopped=1",
+                          (row['message'], row['target'])).fetchone():
+                return True
+            existing = db.execute("SELECT reply,error FROM web_turns WHERE message=? AND target=?",
+                                  (row['message'], row['target'])).fetchone()
+            if existing['reply'] or existing['error']:
+                return True
             if answer:
-                existing = db.execute("SELECT reply FROM web_turns WHERE message=? AND target=?",
-                                      (row['message'], row['target'])).fetchone()
-                if existing['reply']:
-                    return True
                 reply = self.bridge._message(db, row['room'], None, row['target'],
                                              [], 'reply', answer, row['message'])['id']
             db.execute("UPDATE web_turns SET reply=?,error=?,checked=? WHERE message=? AND target=?",

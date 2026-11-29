@@ -9,6 +9,7 @@ HarnessRoom 让不同 AI 助手的原生会话互相派活、直接提问，并�
 ```powershell
 python -m harnessroom serve
 python -m unittest discover -s tests -v
+node --test tests/dsh-stop.test.mjs
 
 # 检查两份公开文档中的相对 Markdown 文件链接，目标缺失时会报错
 Select-String -Path README.md,AGENTS.md -Pattern '\]\((?![a-z]+:|#)([^)#]+\.md)(?:#[^)]*)?\)' -AllMatches |
@@ -24,6 +25,7 @@ Select-String -Path README.md,AGENTS.md -Pattern '\]\((?![a-z]+:|#)([^)#]+\.md)(
 - 跨端消息保留发送者和原文。只有需要处理消息的会话才唤醒。用 `decision` 记录本地用户决定，桥会把结论带入相关联系和交付。
 - 邀请会话只记录入房通知。群聊原文和每个收件人的待发记录写入同一次 SQLite 事务，提交后由服务投递。多人点名共用一个消息编号，各收件人独立回信、排队和重试。正式任务只有一个负责人。`sent` 表示对应宿主已接受投递，实际生成与桌面可见性按客户端证据核验。
 - 网页点名时，将用户原文送入各自会话。Antigravity 使用 Sidecar 转达。按本次提问的原生回执读取最终可见答复，再关联回房间原问题。匹配不明时显示状态，原聊天里的其他回合留在原处。
+- 网页停止所选聊天的当前生成。助手的 `stop` 要同时核对发件人、收件人和当前原生回执。Antigravity 的项目工具还要出示发起请求时返回的私有凭据。一次网页点击带一个请求号，只有原生端确认中断才记录「已停止」。任务状态和交付走原流程。
 - 关系图按房间汇总已送达的助手间发言、提问、回信和定向进度。同一对 App 共用一条线，详情保留实际发言和收件会话。
 
 ## 改动与安全边界

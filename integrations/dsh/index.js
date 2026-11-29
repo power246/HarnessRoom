@@ -10,7 +10,7 @@ export function apply(ctx, options = {}) {
   ctx.tools.register({
     name: 'harnessroom',
     description: 'Use HarnessRoom as this DSH session. List joined rooms with rooms and {}. '
-      + 'Read history with {room}, search with {room, query}, invite with {room, target}, '
+      + 'Stop your own work with stop {room, target, message or task}. Read history with {room}, search with {room, query}, invite with {room, target}, '
       + 'or post with {room, text, mentions?, reply_to?}. Addresses come from room members or sessions.',
     parameters: {
       type: 'object',
@@ -19,7 +19,7 @@ export function apply(ctx, options = {}) {
       properties: {
         operation: { type: 'string', enum: ['rooms', 'invite', 'post', 'history', 'search',
           'projects', 'sessions', 'create-project', 'create-session', 'create-room',
-          'room', 'dispatch', 'send', 'decision', 'deliver'] },
+          'room', 'dispatch', 'send', 'decision', 'deliver', 'stop'] },
         arguments: { type: 'object', additionalProperties: true },
       },
     },

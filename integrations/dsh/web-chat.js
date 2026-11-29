@@ -29,7 +29,34 @@ function finalReply(events, requestId) {
   return null
 }
 
+// DSH writes clock and project instructions as user/message events too.
+function workInput(source) {
+  return !['time-context', 'agent-instructions'].includes(source?.kind)
+}
+
+export function onlyWorkRequest(events, claimedSources = []) {
+  const sources = new Set(claimedSources)
+  for (const event of events)
+    if (event.type === 'user/message' && workInput(event.data.source))
+      sources.add(event.data.source?.rpcId || null)
+  const [onlySource] = sources
+  return sources.size === 1 ? onlySource : null
+}
+
 export function enableWebChat(ctx) {
+  const claims = new Map()
+  ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
+    if (!workInput(message.source)) return
+    const id = agent.session.id
+    const entry = claims.get(id)
+    const sources = entry?.turn === turn ? entry.sources : []
+    sources.push(message.source?.rpcId || null)
+    claims.set(id, {turn, sources})
+  })
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/end' && claims.get(session.id)?.turn === event.data.turn)
+      claims.delete(session.id)
+  })
   const token = randomBytes(32).toString('hex')
   const file = path.join(process.env.DSH_HOME || path.join(homedir(), '.dsh'), 'harnessroom-web.json')
   const server = createServer(async (req, res) => {
@@ -51,12 +78,43 @@ export function enableWebChat(ctx) {
       )
         return json(400, { error: '会话不在该项目中。' })
       if (req.url === '/prompt') {
+        const recorded = ctx.sessions.get(sessionId)?.snapshotEvents() || []
+        if (recorded.some(e => e.type === 'user/message' && e.data.source?.rpcId === requestId))
+          return json(200, { accepted: true })
+        // DSH preserves its inbox on cancel but waits for a new wake. Keep our
+        // next request in the bridge until DSH can start it as its own turn.
+        const boundary = recorded.findLast(e => e.type === 'turn/start' || e.type === 'turn/end')
+        if (boundary?.type === 'turn/start') return json(409, { error: 'DSH 正在回答上一条消息。' })
         const result = await ctx.sessionController.prompt(
           { sessionId, requestId, mode: 'queue', content: [{ type: 'text', text }] },
           AbortSignal.timeout(10000),
         )
         if (!result.accepted) return json(409, { error: 'DSH 尚未接受消息。' })
         return json(200, { accepted: true })
+      }
+      if (req.url === '/stop') {
+        const session = ctx.sessions.get(sessionId)
+        const events = session?.snapshotEvents() || []
+        const start = events.findLastIndex(e => e.type === 'turn/start')
+        if (start < 0 || events.slice(start).some(e => e.type === 'turn/end'))
+          return json(200, { status: 'idle' })
+        const turn = events[start].data.turn
+        const claimed = claims.get(sessionId)
+        const receipt = onlyWorkRequest(events.slice(start), claimed?.turn === turn ? claimed.sources : [])
+        if (requestId && receipt !== requestId) return json(200, { status: 'unmatched' })
+        // No await between inspecting the turn and cancelling on the host event loop.
+        ctx.sessionController.cancel({ sessionId })
+        for (let attempt = 0; attempt < 80; attempt++) {
+          const end = session.snapshotEvents().findLast(e => e.type === 'turn/end' && e.data.turn === turn)
+          if (end) {
+            const reason = end.data.reason
+            const stopped = reason?.kind === 'aborted' && reason.reason?.kind === 'user'
+            return json(200, { status: stopped ? 'stopped' : reason?.kind === 'completed' ? 'finished' : 'unknown',
+              stopped_receipts: stopped && receipt ? [receipt] : [] })
+          }
+          await new Promise(resolve => setTimeout(resolve, 100))
+        }
+        return json(200, { status: 'unknown' })
       }
       if (req.url === '/reply') {
         const session = ctx.sessions.get(sessionId)

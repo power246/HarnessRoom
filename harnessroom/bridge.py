@@ -1,11 +1,14 @@
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import shlex
 import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from .adapters import RetryLater, Unconfirmed
@@ -42,6 +45,21 @@ CREATE TABLE IF NOT EXISTS decisions (
     task TEXT NOT NULL REFERENCES tasks(id), sender TEXT NOT NULL, target TEXT,
     body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS generation_receipts (
+    message TEXT NOT NULL, target TEXT NOT NULL, receipt TEXT NOT NULL, stopped INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(message,target), FOREIGN KEY(message,target) REFERENCES deliveries(message,target)
+);
+CREATE TABLE IF NOT EXISTS stop_proofs (
+    message TEXT PRIMARY KEY REFERENCES messages(id), digest BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stop_requests (
+    id TEXT PRIMARY KEY, room TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL,
+    message TEXT, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS stop_replays (
+    id TEXT PRIMARY KEY, original TEXT NOT NULL REFERENCES stop_requests(id),
+    room TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL, message TEXT
+);
 """
 
 
@@ -67,6 +85,7 @@ class Bridge:
         self.stopping = threading.Event()
         with self.connection() as db:
             db.executescript(SCHEMA)
+            db.execute("UPDATE stop_requests SET status='unknown' WHERE status='stopping'")
         self.web = WebRoom(self)
 
     @contextmanager
@@ -82,11 +101,15 @@ class Bridge:
         finally:
             db.close()
 
-    def _native(self, harness, operation, *args):
+    def _adapter(self, harness):
         if harness not in self.adapters:
             raise ValueError(f"Harness is not configured: {harness}")
+        return self.adapters[harness]
+
+    def _native(self, harness, operation, *args):
+        adapter = self._adapter(harness)
         with self.native_locks[harness]:
-            return getattr(self.adapters[harness], operation)(*args)
+            return getattr(adapter, operation)(*args)
 
     def projects(self, harness=None):
         names = [harness] if harness else list(self.adapters)
@@ -120,6 +143,8 @@ class Bridge:
 
     def _check_session(self, project, address):
         harness, session = address_parts(address)
+        if hasattr(self.adapters.get(harness), "session_title"):
+            return self._native(harness, "session_title", project, session)
         for item in self._native(harness, "sessions", project):
             if item["session"] == session:
                 return item.get("title") or address
@@ -145,9 +170,75 @@ class Bridge:
             raise ValueError("Set allow_project in the bridge configuration for host tools.")
 
         def request(name, args):
+            if name == "stop":
+                return self.stop_work(**args)
             return getattr(self, name.replace("-", "_"))(**args)
 
         return invoke_native(request, str(self.allowed_project), sender, operation, arguments)
+
+    def stop_work(self, room, sender, target, message=None, task=None, request=None):
+        if sender == USER or bool(message) == bool(task):
+            raise ValueError("请指定自己发起的一条原消息或派单。")
+        with self.connection() as db:
+            self._member(db, room, sender)
+            if sender.startswith("antigravity:"):
+                message, _, proof = (message or "").partition(".")
+                stored = db.execute("SELECT digest FROM stop_proofs WHERE message=?", (message,)).fetchone()
+                if not proof or not stored or not hmac.compare_digest(stored[0], hashlib.sha256(proof.encode()).digest()):
+                    raise ValueError("请把自己发起工作时工具返回的 stop_reference 作为 message。")
+            if task:
+                message = self._one(db, "SELECT id FROM messages WHERE room=? AND task=? AND kind='dispatch'",
+                                    (room, task), "找不到原派单。")["id"]
+            original = db.execute("""SELECT m.id,g.receipt FROM messages m JOIN deliveries d ON d.message=m.id
+                LEFT JOIN generation_receipts g USING(message,target)
+                WHERE m.room=? AND m.id=? AND m.sender=? AND d.target=?
+                AND m.kind IN ('question','message','dispatch')
+                AND NOT (m.kind='dispatch' AND EXISTS (SELECT 1 FROM web_tasks WHERE task=m.task))""",
+                (room, message, sender, target)).fetchone()
+            if not original:
+                raise ValueError("只能停止自己向该成员发起的工作。")
+            if not original["receipt"]:
+                return {"status": "unmatched"}
+        return self.interrupt(room, target, sender, request or new_id(), message, original["receipt"])
+
+    def interrupt(self, room, target, actor, request, message=None, expected=None):
+        request = str(uuid.UUID(request))
+        with self.connection(write=True) as db:
+            project = self._member(db, room, target)["project"]
+            self._check_project(project)
+            if target == USER:
+                raise ValueError("请选择原生助手。")
+            row = db.execute("""SELECT room,target,actor,message,status,detail FROM stop_requests WHERE id=?
+                UNION ALL SELECT a.room,a.target,a.actor,a.message,r.status,r.detail FROM stop_replays a
+                JOIN stop_requests r ON r.id=a.original WHERE a.id=?""", (request, request)).fetchone()
+            if row:
+                if (row["room"], row["target"], row["actor"], row["message"]) != (room, target, actor, message):
+                    raise ValueError("停止请求编号已使用。")
+                return {"status": row["status"], "detail": row["detail"]}
+            pending = db.execute("SELECT * FROM stop_requests WHERE target=? AND status='stopping'", (target,)).fetchone()
+            if pending:
+                if (actor, room, message) != (pending["actor"], pending["room"], pending["message"]):
+                    db.execute("INSERT INTO stop_requests(id,room,target,actor,message,status) VALUES (?,?,?,?,?,'busy')",
+                               (request, room, target, actor, message))
+                    return {"status": "busy"}
+                db.execute("INSERT INTO stop_replays VALUES (?,?,?,?,?,?)",
+                           (request, pending["id"], room, target, actor, message))
+                return {"status": "stopping"}
+            db.execute("INSERT INTO stop_requests(id,room,target,actor,message,status) VALUES (?,?,?,?,?,'stopping')",
+                       (request, room, target, actor, message))
+        host, session = address_parts(target)
+        with self.native_locks.get(host, nullcontext()):
+            try:
+                result = self._adapter(host).interrupt(project, session, json.loads(expected) if expected else None)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
+                result = {"status": "unknown", "detail": str(exc)}
+            with self.connection(write=True) as db:
+                for receipt in result.get("stopped_receipts", []):
+                    db.execute("UPDATE generation_receipts SET stopped=1 WHERE target=? AND receipt=?",
+                               (target, json.dumps(receipt)))
+                db.execute("UPDATE stop_requests SET status=?,detail=? WHERE id=?",
+                           (result["status"], result.get("detail", ""), request))
+        return {k: v for k, v in result.items() if k != "stopped_receipts"}
 
     def create_room(self, project, goal, owner, owner_project):
         self._check_project(owner_project)
@@ -217,7 +308,8 @@ class Bridge:
     def _view(db, row):
         item = dict(row)
         deliveries = [dict(r) for r in db.execute(
-            "SELECT target, status, error, retry_at, decisions FROM deliveries WHERE message=? ORDER BY rowid",
+            """SELECT d.target,d.status,d.error,d.retry_at,d.decisions,g.stopped FROM deliveries d
+            LEFT JOIN generation_receipts g USING(message,target) WHERE d.message=? ORDER BY d.rowid""",
             (item["id"],))]
         decisions = {}
         for delivery in deliveries:
@@ -245,7 +337,14 @@ class Bridge:
             )]
             db.execute("INSERT INTO deliveries(message,target,status,decisions) VALUES (?,?,'pending',?)",
                        (message, target, json.dumps(decisions)))
-        return self._view(db, db.execute("SELECT * FROM messages WHERE id=?", (message,)).fetchone())
+        result = self._view(db, db.execute("SELECT * FROM messages WHERE id=?", (message,)).fetchone())
+        # A project-bound Antigravity MCP server can be shared by several chats.
+        # Only the originating tool call sees this receipt; room/history exposes the public ID.
+        if sender.startswith("antigravity:") and recipients and kind in {"question", "message", "dispatch"}:
+            proof = secrets.token_urlsafe(24)
+            db.execute("INSERT INTO stop_proofs VALUES (?,?)", (message, hashlib.sha256(proof.encode()).digest()))
+            result["stop_reference"] = message + "." + proof
+        return result
 
     def history(self, room, sender, after=0, limit=50, message=None):
         with self.connection() as db:
@@ -342,7 +441,10 @@ class Bridge:
                 db.execute("INSERT INTO web_tasks VALUES (?)", (task,))
             message = self._message(db, room, task, sender, [target], "dispatch", requirements)
         self.wake.set()
-        return {"task": task, "session": target, "message": message["id"], "status": message["status"]}
+        result = {"task": task, "session": target, "message": message["id"], "status": message["status"]}
+        if not via_web and "stop_reference" in message:
+            result["stop_reference"] = message["stop_reference"]
+        return result
 
     def send(self, room, task, sender, target, text, kind="message", reply_to=None):
         if not task or (kind == "reply") != bool(reply_to):
@@ -497,21 +599,30 @@ class Bridge:
                 db.execute("UPDATE deliveries SET status='submitting' WHERE message=? AND target=?",
                            (message["id"], message["target"]))
         harness, session = address_parts(member["address"])
+        # Publish the receipt before a stop or reply reader can observe the new native turn.
+        with self.native_locks.get(harness, nullcontext()):
+            self._submit(message, task, goal, member, harness, session)
+        return True
+
+    def _submit(self, message, task, goal, member, harness, session):
         cursor = None
         status, error, retry_at = "sent", None, 0
         try:
             if message["web_input"]:
-                cursor = self._native(harness, "start_chat", member["project"], session, message["body"], message["id"])
+                cursor = self._adapter(harness).start_chat(member["project"], session, message["body"], message["id"])
             elif member["address"] != USER:
-                self._native(harness, "deliver", member["project"], session, self._envelope(message, task, goal))
+                cursor = self._adapter(harness).deliver(member["project"], session, self._envelope(message, task, goal))
         except RetryLater as exc:
             status, error, retry_at = "waiting", str(exc), time.time() + 3
         except Unconfirmed as exc:
             status, error = "uncertain", str(exc)
-        except (RuntimeError, ValueError, OSError, AttributeError) as exc:
+        except (RuntimeError, ValueError, OSError, AttributeError, KeyError) as exc:
             status, error = "failed", str(exc)
         with self.connection(write=True) as db:
             if cursor is not None:
+                receipt = cursor["checkpoint"] if harness == "astrbot" and isinstance(cursor, dict) else cursor
+                db.execute("INSERT OR REPLACE INTO generation_receipts(message,target,receipt) VALUES (?,?,?)",
+                           (message["id"], message["target"], json.dumps(receipt)))
                 db.execute("UPDATE web_turns SET cursor=? WHERE message=? AND target=?",
                            (json.dumps(cursor), message["id"], message["target"]))
             db.execute("UPDATE deliveries SET status=?, error=?, retry_at=? WHERE message=? AND target=?",
@@ -521,7 +632,6 @@ class Bridge:
                     db.execute("UPDATE tasks SET status='assigned' WHERE id=? AND status='pending'", (task["id"],))
                 if message["kind"] == "delivery":
                     db.execute("UPDATE tasks SET status='delivered' WHERE id=?", (task["id"],))
-        return True
 
     def pump(self):
         while not self.stopping.is_set():

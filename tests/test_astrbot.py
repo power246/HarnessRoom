@@ -26,7 +26,8 @@ class AstrBotDeliveryTests(unittest.TestCase):
 
     def test_replay_finds_the_exact_saved_user_message_across_pages(self):
         generated_quote = {"content": {"type": "bot", "message": [{"text": self.text}]}}
-        saved_request = {"content": {"type": "user", "message": [{"type": "plain", "text": self.text}]}}
+        saved_request = {"llm_checkpoint_id": "original",
+                         "content": {"type": "user", "message": [{"type": "plain", "text": self.text}]}}
         with (
             patch.object(self.adapter, "session_details", side_effect=[
                 {**self.details, "history": [generated_quote], "has_more": True},
@@ -34,7 +35,7 @@ class AstrBotDeliveryTests(unittest.TestCase):
             ]) as details,
             patch.object(self.adapter, "_authorized") as submit,
         ):
-            self.adapter.deliver(self.project, self.session, self.text)
+            self.assertEqual(self.adapter.deliver(self.project, self.session, self.text), "original")
         self.assertEqual(details.call_count, 2)
         submit.assert_not_called()
 
@@ -59,13 +60,14 @@ class AstrBotDeliveryTests(unittest.TestCase):
             answer = self.adapter.chat_reply(self.project, self.session, {"user": 1, "checkpoint": "first"}, "相同的问题")
         self.assertEqual(answer, "第一轮回答")
 
-    def test_delivery_accepts_first_sse_event_without_waiting_for_assistant(self):
+    def test_delivery_returns_the_native_checkpoint_without_waiting_for_assistant(self):
         class NativeResponse:
             headers = Message()
             headers["Content-Type"] = "text/event-stream"
 
             def __iter__(self):
                 yield b'data: {"type":"session_id","session_id":"native-webchat-session"}\n'
+                yield b'data: {"type":"user_message_saved","data":{"id":42,"llm_checkpoint_id":"original"}}\n'
                 raise AssertionError("Delivery must return after native acceptance.")
 
         @contextlib.contextmanager
@@ -79,4 +81,5 @@ class AstrBotDeliveryTests(unittest.TestCase):
             patch.object(self.adapter, "session_details", return_value=self.details),
             patch.object(self.adapter, "_authorized", side_effect=accepted),
         ):
-            self.adapter.deliver(self.project, self.session, self.text)
+            self.assertEqual(self.adapter.deliver(self.project, self.session, self.text),
+                             {"user": 42, "checkpoint": "original"})

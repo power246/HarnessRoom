@@ -170,7 +170,7 @@ class AstrBotAdapter:
         return self._request("GET", f"/chat/sessions/{quote(session, safe='')}?{query}")
 
     @staticmethod
-    def _message_seen(history, marker):
+    def _saved_message(history, marker):
         for record in history:
             content = record.get("content")
             if isinstance(content, str):
@@ -178,8 +178,8 @@ class AstrBotAdapter:
             if isinstance(content, dict) and content.get("type") == "user":
                 for part in content.get("message") or []:
                     if isinstance(part, dict) and part.get("text", "").partition("\n")[0] == marker:
-                        return True
-        return False
+                        return record
+        return None
 
     def deliver(self, project, session, text):
         project_id = self._need_project(project)["project_id"]
@@ -192,25 +192,16 @@ class AstrBotAdapter:
                 or (details.get("session") or {}).get("platform_id") != "webchat"
             ):
                 raise RuntimeError("The native WebChat session does not belong to this AstrBot project.")
-            if self._message_seen(details.get("history", []), marker):
-                return
+            saved = self._saved_message(details.get("history", []), marker)
+            if saved is not None:
+                return saved.get("llm_checkpoint_id")
             if details.get("active_runs") or details.get("is_running"):
                 raise RetryLater("AstrBot WebChat still has an active turn.")
             if not details.get("has_more"):
                 break
             page += 1
 
-        with self._authorized("POST", "/chat", {"session_id": session, "message": text}) as response:
-            if response.headers.get_content_type() != "text/event-stream":
-                self._data(response)
-                raise RuntimeError("AstrBot did not acknowledge a native chat run.")
-            for line in response:
-                if line.startswith(b"data:"):
-                    data = json.loads(line[5:])
-                    if data.get("type") == "session_id" and data.get("session_id") == session:
-                        return
-                    break
-            raise RetryLater("AstrBot's native run acknowledgement was interrupted.")
+        return self._submit(session, text)
 
     def start_chat(self, project, session, text, request):
         details = self.session_details(session)
@@ -219,6 +210,9 @@ class AstrBotAdapter:
             raise ValueError("这条 AstrBot 聊天不在所选项目里。")
         if details.get("active_runs") or details.get("is_running"):
             raise RetryLater("AstrBot 正在回答上一条消息。")
+        return self._submit(session, text)
+
+    def _submit(self, session, text):
         try:
             with self._authorized("POST", "/chat", {"session_id": session, "message": text}) as response:
                 confirmed = False
@@ -236,6 +230,12 @@ class AstrBotAdapter:
         except (RetryLater, ValueError) as exc:
             raise Unconfirmed("AstrBot 的发送回执中断，请在原聊天核对。") from exc
         raise Unconfirmed("AstrBot 未返回这次提问的编号，请在原聊天核对。")
+
+    def interrupt(self, project, session, expected):
+        if not any(row["session"] == session for row in self.sessions(project)):
+            raise ValueError("这条 AstrBot 聊天不在所选项目里。")
+        return self._request("POST", "/plugins/extensions/harnessroom/stop",
+                             {"session": session, "expected": expected})
 
     def chat_reply(self, project, session, cursor, text):
         if not isinstance(cursor, dict) or not {"user", "checkpoint"} <= cursor.keys():

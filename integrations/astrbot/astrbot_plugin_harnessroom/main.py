@@ -11,6 +11,7 @@ from astrbot.api.star import Context, Star
 
 
 OPERATIONS = {
+    "stop": {"room", "target", "message", "task", "request"},
     "rooms": set(),
     "invite": {"room", "target"},
     "post": {"room", "text", "task", "mentions", "reply_to", "kind"},
@@ -51,6 +52,42 @@ def request(config, operation, arguments):
 class HarnessRoomPlugin(Star):
     def __init__(self, context: Context):
         super().__init__(context)
+        context.register_web_api("/harnessroom/stop", self.stop_generation, ["POST"], "停止指定 WebChat 的当前生成")
+
+    async def terminate(self):
+        routes = self.context.registered_web_apis
+        routes[:] = [r for r in routes if r[1] != self.stop_generation]
+
+    async def stop_generation(self):
+        from astrbot.api.web import request as web_request
+        from astrbot.core.utils.active_event_registry import active_event_registry as registry
+
+        body = await web_request.json()
+        sid, expected = body["session"], body.get("expected")
+        config = json.loads(Path(os.environ["HARNESSROOM_ASTRBOT_CONFIG"]).read_text(encoding="utf-8-sig"))
+        project = await self.context.get_db().get_project_by_session(session_id=sid, creator=web_request.username)
+        if not project or not project.workspace_path or Path(project.workspace_path).resolve() != Path(config["allow_project"]).resolve():
+            return {"status": "error", "message": "这条聊天不在当前项目。"}
+        origin = f"webchat:FriendMessage:webchat!{web_request.username}!{sid}"
+        # The stock stop action acts on every event, including background work. Check
+        # that exact set without yielding the host loop before invoking the same action.
+        events = set(registry._events.get(origin, ()))
+        events.update(e for t, e in registry._background_tasks.get(origin, {}).items() if not t.done())
+        if not events:
+            result = {"status": "idle"}
+        elif expected and any(e.get_extra("llm_checkpoint_id") != expected for e in events):
+            result = {"status": "unmatched"}
+        else:
+            registry.request_agent_stop_all(origin)
+            for _ in range(80):
+                if all(e.get_extra("agent_user_aborted") for e in events):
+                    break
+                await asyncio.sleep(.1)
+            stopped = [e for e in events if e.get_extra("agent_user_aborted")]
+            result = {"status": "stopped" if len(stopped) == len(events) else "unknown",
+                      "stopped_receipts": [e.get_extra("llm_checkpoint_id") for e in stopped],
+                      "detail": f"已中断 {len(stopped)} 个生成。" if len(stopped) > 1 else ""}
+        return {"status": "ok", "data": result}
 
     async def _bridge_identity(self, event, config):
         if event.get_platform_id() != "webchat":
@@ -72,7 +109,7 @@ class HarnessRoomPlugin(Star):
         """Read a room, send messages, record decisions, or deliver through HarnessRoom.
 
         Args:
-            operation(string): projects, sessions, create-project, create-session, create-room, rooms, room, invite, post, history, search, dispatch, send, decision, or deliver.
+            operation(string): projects, sessions, create-project, create-session, create-room, rooms, room, invite, post, history, search, dispatch, send, decision, deliver, or stop. For stop supply room, target, and your original message or task.
             arguments(object): HarnessRoom operation parameters. Include room and task IDs when relevant. The current WebChat session supplies its own identity and project.
         """
         try:
@@ -104,7 +141,7 @@ class HarnessRoomPlugin(Star):
                 args["path"] = project
             if operation == "create-room":
                 args.update(owner=sender, owner_project=project)
-            if operation in {"dispatch", "send", "decision", "deliver", "rooms", "invite", "post", "history", "search"}:
+            if operation in {"dispatch", "send", "decision", "deliver", "rooms", "invite", "post", "history", "search", "stop"}:
                 args["sender"] = sender
             result = await asyncio.to_thread(request, config, operation, args)
         except ValueError as exc:

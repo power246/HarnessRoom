@@ -155,6 +155,9 @@ aside {
   color: var(--green);
   font-size: 0.9rem;
 }
+.member-row { display: grid; grid-template-columns: 1fr auto; align-items: center; }
+.stop-button { color: var(--muted); min-width: 32px; }
+.stop-result { display: block; padding: 5px 12px; font-size: .9rem; }
 #rooms,
 #members {
   display: grid;

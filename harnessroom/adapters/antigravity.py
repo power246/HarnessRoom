@@ -1,5 +1,9 @@
 import json
+import os
 import re
+import sqlite3
+import subprocess
+from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -113,6 +117,68 @@ class AntigravityAdapter:
 
     def chat_reply(self, project, session, cursor, text):
         return self._call(self._project(project), "chat-reply", session=session, text=text, request=cursor)["answer"]
+
+    def interrupt(self, project, session, expected):
+        binding = self._project(project)
+        session = str(UUID(session))
+        with closing(sqlite3.connect((self.agent_home / "conversation_summaries.db").as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("""SELECT not_fully_idle FROM conversation_summaries WHERE conversation_id=?
+                    AND project_id=? AND parent_conversation_id='' AND NOT killed""",
+                             (session, binding["project_id"])).fetchone()
+        if not row:
+            raise ValueError("这条 Antigravity 聊天不在所选项目里。")
+        if not row[0]:
+            return {"status": "idle"}
+        if expected:
+            # The accessible control is session-scoped, with no compare-and-interrupt operation.
+            return {"status": "unmatched"}
+        if os.name != "nt":
+            return {"status": "manual"}
+        receipt = self._current_web_receipt(binding, session, require_unanswered=True)
+        helper = Path(__file__).with_name("antigravity-stop.ps1")
+        try:
+            result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
+                                     str(helper), "-Session", session], capture_output=True, timeout=30,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            return {"status": "unknown"}
+        status = result.stdout.strip().decode("ascii", errors="replace")
+        if result.returncode or status not in {"manual", "unknown", "stopped"}:
+            return {"status": "unknown"}
+        receipts = [receipt] if status == "stopped" and receipt and receipt == self._current_web_receipt(binding, session) else []
+        return {"status": status, "stopped_receipts": receipts}
+
+    def _current_web_receipt(self, binding, session, require_unanswered=False):
+        # Only correlate the single sidecar input following the receipt's byte offset.
+        path = self.agent_home / "sidecar_data" / binding["sidecar"] / "data" / "harnessroom-receipts.sqlite3"
+        transcript = self.agent_home / "brain" / session / ".system_generated/logs/transcript_full.jsonl"
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT request,offset FROM web_offsets WHERE session=? ORDER BY rowid DESC LIMIT 1",
+                                 (session,)).fetchone()
+            if row:
+                has_input = False
+                with transcript.open("rb") as file:
+                    file.seek(row[1])
+                    for line in file:
+                        if not line.endswith(b"\n"):
+                            return None
+                        step = json.loads(line)
+                        source = step.get("source")
+                        if source == "USER":
+                            return None
+                        if source == "SYSTEM" and "\n[Message] timestamp=" in step.get("content", ""):
+                            if has_input:
+                                return None
+                            has_input = True
+                        if (require_unanswered and source == "MODEL" and step.get("type") == "PLANNER_RESPONSE"
+                                and step.get("content") and not step.get("tool_calls")):
+                            return None
+                if has_input:
+                    return row[0]
+        except (sqlite3.Error, OSError, ValueError):
+            pass
+        return None
 
     @staticmethod
     def prompt_help(message):

@@ -50,6 +50,8 @@ class _AppServer:
         self.next_id = 0
         self.web_sessions = set()
         self.declined_turns = set()
+        self.running = {}
+        self.interrupt_watch = {}
         self.reader = threading.Thread(target=self._receive, daemon=True)
         self.reader.start()
         try:
@@ -77,9 +79,16 @@ class _AppServer:
                 method = packet.get("method")
                 if method and "id" in packet:
                     self._decline_unattended_request(packet)
+                elif method == "turn/started":
+                    self.running[packet["params"]["threadId"]] = packet["params"]["turn"]["id"]
                 elif method == "turn/completed":
                     thread_id = packet["params"]["threadId"]
                     status = packet["params"]["turn"]["status"]
+                    turn_id = packet["params"]["turn"]["id"]
+                    if self.running.get(thread_id) == turn_id:
+                        self.running.pop(thread_id, None)
+                    if turn_id in self.interrupt_watch:
+                        self.interrupt_watch[turn_id] = status
                     if status != "completed":
                         LOG.warning("Codex turn %s for %s; inspect the native conversation", status, thread_id)
                     self._write({"id": f"release-{thread_id}", "method": "thread/unsubscribe",
@@ -272,29 +281,106 @@ class CodexAdapter:
         if thread["id"] != session or self._path(thread["cwd"]) != path:
             raise RuntimeError("Codex returned a session outside the requested project")
 
-    def _already_received(self, client, session, text):
+    def session_title(self, project, session):
+        with self._lock:
+            thread = self._new_sessions.get(session) or self._client().call(
+                "thread/read", {"threadId": session, "includeTurns": False})["thread"]
+            self._verify_target(thread, self._path(project), session)
+            return thread.get("name") or thread.get("preview") or session
+
+    def _received_turn(self, client, session, text):
         marker = text.partition("\n")[0]
         if not MESSAGE_MARKER.fullmatch(marker):
-            return False
+            return None
 
-        def contains_marker(turns):
-            return any(
-                entry["text"].partition("\n")[0] == marker
-                for turn in turns for item in turn["items"] if item["type"] == "userMessage"
-                for entry in item["content"] if entry["type"] == "text"
-            )
+        def matching_turn(turns):
+            for turn in turns:
+                if any(entry["text"].partition("\n")[0] == marker
+                       for item in turn["items"] if item["type"] == "userMessage"
+                       for entry in item["content"] if entry["type"] == "text"):
+                    return turn["id"]
+            return None
 
         turns = self._pages(client, "thread/turns/list", {"threadId": session, "itemsView": "full"})
         try:
-            return contains_marker(turns)
+            return matching_turn(turns)
         except _RPCError as error:
             if error.code != -32601:
                 raise
             history = client.call("thread/read", {"threadId": session, "includeTurns": True})["thread"]["turns"]
-            return contains_marker(history)
+            return matching_turn(history)
 
     def deliver(self, project, session, text):
-        self._start_turn(project, session, text, True)
+        return self._start_turn(project, session, text, True)
+
+    @staticmethod
+    def _external_turn(thread):
+        # A separate App Server can report notLoaded while the desktop owns the
+        # writer. Read only lifecycle events from this thread's own native journal.
+        if not thread.get("path"):
+            return None
+        active = None
+        with Path(thread["path"]).open("rb") as journal:
+            for line in journal:
+                if b'"event_msg"' not in line or not line.endswith(b"\n"):
+                    continue
+                if not any(k in line for k in (b'"task_started"', b'"task_complete"', b'"turn_aborted"')):
+                    continue
+                event = json.loads(line)
+                if event.get("type") != "event_msg":
+                    continue
+                data = event["payload"]
+                if data.get("type") == "task_started":
+                    active = data.get("turn_id")
+                elif data.get("type") in {"task_complete", "turn_aborted"} and data.get("turn_id") == active:
+                    active = None
+        return active
+
+    def interrupt(self, project, session, expected):
+        with self._lock:
+            client = self._client()
+
+            def read():
+                thread = client.call("thread/read", {"threadId": session, "includeTurns": True})["thread"]
+                self._verify_target(thread, self._path(project), session)
+                return thread
+
+            thread = read()
+            active = next((t["id"] for t in reversed(thread["turns"]) if t["status"] == "inProgress"), None)
+            owned = client.running.get(session)
+            turn = owned or self._external_turn(thread) or active
+            if not turn:
+                return {"status": "unknown" if thread.get("status", {}).get("type") == "active" else "idle"}
+            if expected and turn != expected:
+                return {"status": "unmatched"}
+            if not owned:
+                # Independent stdio clients can read stale turns but cannot control the live writer.
+                return {"status": "manual", "detail": "当前生成由其他 Codex 客户端运行。"}
+            client.interrupt_watch[turn] = None
+            try:
+                try:
+                    client.call("turn/interrupt", {"threadId": session, "turnId": turn})
+                except _RPCError as exc:
+                    if not any(x in str(exc).lower() for x in ("not found", "not loaded", "no active", "not running")):
+                        raise
+                    state = client.interrupt_watch[turn] or next(
+                        (t["status"] for t in read()["turns"] if t["id"] == turn), None)
+                    if state == "completed":
+                        return {"status": "finished"}
+                    if client.interrupt_watch[turn] == "interrupted":
+                        return {"status": "stopped", "stopped_receipts": [turn]}
+                    return {"status": "unknown"}
+                for _ in range(35):
+                    state = client.interrupt_watch[turn] or next(
+                        (t["status"] for t in reversed(read()["turns"]) if t["id"] == turn), None)
+                    if state == "interrupted":
+                        return {"status": "stopped", "stopped_receipts": [turn]}
+                    if state == "completed":
+                        return {"status": "finished"}
+                    time.sleep(.12)
+                return {"status": "unknown"}
+            finally:
+                client.interrupt_watch.pop(turn, None)
 
     def start_chat(self, project, session, text, request):
         return self._start_turn(project, session, text, False)
@@ -330,9 +416,10 @@ class CodexAdapter:
                 if not fresh:
                     thread = client.call("thread/read", {**params, "includeTurns": False})["thread"]
                 self._verify_target(thread, path, session)
-                if collaboration and self._already_received(client, session, text):
+                received = self._received_turn(client, session, text) if collaboration else None
+                if received:
                     self._new_sessions.pop(session, None)
-                    return
+                    return received
                 if thread.get("status", {}).get("type") == "active":
                     raise RetryLater("Codex is still running this session")
                 if not fresh:

@@ -144,9 +144,47 @@ function sidebar() {
           $('body').focus()
         })
         b.setAttribute('aria-pressed', mentions.has(m.address))
-        return b
+        const row = el('div', undefined, 'member-row')
+        row.append(b, stopButton(m.address))
+        return row
       }),
   )
+}
+const stopLabels = {stopping: '正在停止', stopped: '已停止生成', finished: '已经答完', idle: '当前没有生成',
+  unknown: '待核对，请查看原聊天', manual: '请到原 App 的这条聊天点停止', busy: '正在处理另一次停止请求',
+  unmatched: '当前处理的是其他工作或无法确认归属'}
+const stopping = new Set()
+function stopButton(target, task) {
+  const key = room.id + '/' + target
+  const label = task ? '停止该助手生成' : '停止生成'
+  const b = button(task ? label : '■', async () => {
+    if (stopping.has(key)) return
+    const rev = epoch
+    const resultLine = el('span', '正在停止', 'stop-result')
+    resultLine.setAttribute('role', 'status')
+    const parent = task ? $('dialog-body') : $('notice').parentElement
+    parent.querySelector('.stop-result')?.remove()
+    if (task) parent.append(resultLine)
+    else $('notice').after(resultLine)
+    stopping.add(key)
+    b.disabled = true
+    try {
+      const r = await action('stop', {request: crypto.randomUUID(), ...(task ? {task} : {target})})
+      if (rev === epoch) resultLine.textContent = memberName(target) + ' · ' + (stopLabels[r.status] || '待核对') + (r.detail ? ' · ' + r.detail : '')
+      else resultLine.remove()
+    } catch (error) {
+      resultLine.textContent = '待核对，请查看原聊天'
+      throw error
+    } finally {
+      stopping.delete(key)
+      b.disabled = false
+      if (rev === epoch) await refresh()
+    }
+  }, 'stop-button')
+  b.title = '停止' + memberName(target) + '当前的回答'
+  b.setAttribute('aria-label', task ? label : '停止生成 · ' + memberName(target))
+  b.disabled = stopping.has(key)
+  return b
 }
 function toggle(addr) {
   if (mentions.has(addr)) mentions.delete(addr)
@@ -186,6 +224,7 @@ async function openRoom(next) {
   items = []
   states = []
   pendingRequest = null
+  $('notice').parentElement.querySelector('.stop-result')?.remove()
   $('sidebar').classList.remove('open')
   report()
   close()
@@ -276,6 +315,10 @@ function messageRow(m, actions = true) {
   box.append(el('div', m.body, 'text'))
   const deliveryStates = states.filter((s) => s.message === m.id)
   for (const s of deliveryStates) {
+    if (s.stopped) {
+      box.append(el('div', memberName(s.target) + ' · 已停止生成', 'meta'))
+      continue
+    }
     const issue = s.reply_error || s.error
     const awaitingReply = s.web_input && s.status === 'sent' && !s.reply
     if (issue || s.status !== 'sent' || awaitingReply) {
@@ -386,6 +429,7 @@ function taskDetail(t) {
     if (v) dl.append(el('dt', k), el('dd', v))
   node.append(
     dl,
+    stopButton(t.target, t.id),
     button('相关消息', async () => {
       const rows = await action('task-messages', { task: t.id })
       const body = modal('相关消息')

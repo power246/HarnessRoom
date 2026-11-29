@@ -15,6 +15,8 @@ TOOL = {
     "name": "harnessroom",
     "description": (
         "Collaborate through HarnessRoom as the current native session. "
+        "Use stop with room, target and the message or task you initiated to interrupt that work. "
+        "If your send result includes stop_reference, keep it private and pass it as message for stop. "
         "Use rooms, invite, post (mentions or reply_to), history and search for room chat. Use room to find participants; send a question or reply; deliver finished work to its initiator."
     ),
     "inputSchema": {

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from harnessroom.adapters import RetryLater
 from harnessroom.adapters.astrbot import AstrBotAdapter
+from harnessroom.adapters.codex import CodexAdapter
 from harnessroom.bridge import Bridge
 from harnessroom import mcp
 
@@ -77,6 +78,83 @@ class BridgeTest(unittest.TestCase):
                 mcp.invoke(config, None, params)
             mcp.invoke(config, "antigravity:bound", {**params, "_meta": {"threadId": thread}})
             request.assert_called_with(config, "rooms", {"sender": "antigravity:bound"})
+
+    def test_stop_checks_initiator_and_recipient_and_keeps_the_task(self):
+        self.codex.deliver = Mock(return_value="native-turn")
+        self.dsh.deliver = Mock(return_value="other-turn")
+        self.flush()
+        self.codex.interrupt = Mock(return_value={"status": "stopped", "stopped_receipts": ["native-turn"]})
+        args = dict(room=self.room, task=self.front, target="codex:frontend", request=str(uuid4()))
+        with self.assertRaisesRegex(ValueError, "自己"):
+            self.bridge.native_tool("dsh:backend", "stop", args)
+        with self.assertRaisesRegex(ValueError, "自己"):
+            self.bridge.native_tool("codex:owner", "stop", {**args, "target": "dsh:backend"})
+        self.codex.interrupt.assert_not_called()
+        before = self.bridge.room(self.room, self.front)["tasks"]
+        for _ in range(2):
+            result = self.bridge.native_tool("codex:owner", "stop", args)
+            self.assertEqual(result["status"], "stopped")
+        self.codex.interrupt.assert_called_once_with(self.project, "frontend", "native-turn")
+        self.assertEqual(self.bridge.room(self.room, self.front)["tasks"], before)
+
+    def test_web_return_address_grants_no_stop_authority(self):
+        dispatch = self.bridge.web.operate("dispatch", dict(room=self.room, sender="codex:owner",
+                    target="dsh:backend", role="测试", text="检查"))
+        with self.assertRaisesRegex(ValueError, "自己"):
+            self.bridge.native_tool("codex:owner", "stop", dict(room=self.room, task=dispatch["task"], target="dsh:backend"))
+        self.dsh.interrupt = Mock(return_value={"status": "idle"})
+        self.bridge.web.operate("stop", dict(room=self.room, task=dispatch["task"], request=str(uuid4())))
+        self.dsh.interrupt.assert_called_once_with(self.project, "backend", None)
+
+    def test_old_receipt_cannot_stop_a_later_private_turn(self):
+        self.dsh.deliver = Mock(return_value="first")
+        self.flush()
+        self.dsh.interrupt = Mock(return_value={"status": "unmatched"})
+        result = self.bridge.stop_work(self.room, "codex:owner", "dsh:backend", task=self.back)
+        self.assertEqual(result["status"], "unmatched")
+        self.dsh.interrupt.assert_called_once_with(self.project, "backend", "first")
+        with self.bridge.connection() as db:
+            self.assertEqual(db.execute("SELECT sum(stopped) FROM generation_receipts").fetchone()[0], 0)
+
+    def test_codex_external_writer_takes_precedence_over_stale_turns(self):
+        adapter = CodexAdapter()
+        client = Mock(running={})
+        client.call.return_value = {"thread": {"id": "frontend", "cwd": self.project,
+                                    "turns": [{"id": "old", "status": "inProgress"}]}}
+        with patch.object(adapter, "_client", return_value=client), patch.object(adapter, "_external_turn", return_value="private"):
+            self.assertEqual(adapter.interrupt(self.project, "frontend", "old")["status"], "unmatched")
+            self.assertEqual(adapter.interrupt(self.project, "frontend", None)["status"], "manual")
+        self.assertTrue(all(call.args[0] == "thread/read" for call in client.call.call_args_list))
+
+    def test_restart_and_repeated_clicks_never_resend_an_uncertain_stop(self):
+        first, repeated, busy = (str(uuid4()) for _ in range(3))
+        target = "dsh:backend"
+        with self.bridge.connection(write=True) as db:
+            db.execute("INSERT INTO stop_requests(id,room,target,actor,status) VALUES (?,?,?,?,'stopping')",
+                       (first, self.room, target, "local:user"))
+        args = dict(room=self.room, target=target, request=repeated)
+        self.assertEqual(self.bridge.web.operate("stop", args)["status"], "stopping")
+        self.assertEqual(self.bridge.interrupt(self.room, target, "codex:owner", busy, "other")["status"], "busy")
+        reopened = Bridge(self.bridge.database, [self.dsh], allowed_project=self.root)
+        self.dsh.interrupt = Mock()
+        for request in (first, repeated):
+            self.assertEqual(reopened.web.operate("stop", {**args, "request": request})["status"], "unknown")
+        self.assertEqual(reopened.interrupt(self.room, target, "codex:owner", busy, "other")["status"], "busy")
+        self.dsh.interrupt.assert_not_called()
+
+    def test_project_bound_tool_needs_its_original_private_receipt(self):
+        actor = "antigravity:bound"
+        with self.bridge.connection(write=True) as db:
+            db.execute("INSERT INTO members VALUES (?,?,?,?)", (self.room, actor, self.project, "测试"))
+        self.dsh.deliver = Mock(return_value="this-turn")
+        posted = self.bridge.post(self.room, actor, "question", ["dsh:backend"], kind="question")
+        self.flush()
+        self.assertNotIn("stop_reference", self.bridge.history(self.room, actor, message=posted["id"])[0])
+        with self.assertRaisesRegex(ValueError, "stop_reference"):
+            self.bridge.stop_work(self.room, actor, "dsh:backend", message=posted["id"])
+        self.dsh.interrupt = Mock(return_value={"status": "stopped", "stopped_receipts": ["this-turn"]})
+        self.bridge.stop_work(self.room, actor, "dsh:backend", message=posted["stop_reference"])
+        self.dsh.interrupt.assert_called_once_with(self.project, "backend", "this-turn")
 
     def test_web_request_replay_and_native_reply_correlation(self):
         self.flush()

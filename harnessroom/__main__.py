@@ -16,6 +16,7 @@ from .bridge import Bridge
 
 
 OPERATIONS = {
+    "stop": "stop_work",
     "projects": "projects", "sessions": "sessions", "create-project": "create_project",
     "create-session": "create_session", "native-tool": "native_tool",
     "create-room": "create_room", "room": "room", "dispatch": "dispatch", "send": "send",

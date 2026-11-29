@@ -1,6 +1,7 @@
 """Operations available to host tools with a native session identity."""
 
 OPERATIONS = {
+    "stop": {"room", "target", "message", "task", "request"},
     "rooms": set(),
     "invite": {"room", "target"},
     "post": {"room", "text", "task", "mentions", "reply_to", "kind"},
@@ -26,6 +27,8 @@ def invoke(request, project, sender, operation, args):
     if args.keys() - OPERATIONS[operation]:
         raise ValueError("Unexpected operation arguments. This server binds its sender and project.")
     args = dict(args)
+    if operation == "stop":
+        args["sender"] = sender
     if operation in ROOM_OPERATIONS:
         if not args.get("room"):
             raise ValueError("Supply a room ID.")

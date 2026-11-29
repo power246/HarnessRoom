@@ -234,6 +234,9 @@ class DshAdapter:
     def chat_reply(self, project, session, cursor, text):
         return self._web_chat("/reply", project, session, cursor).get("answer")
 
+    def interrupt(self, project, session, expected):
+        return self._web_chat("/stop", project, session, expected)
+
     def deliver(self, project, session, text):
         workspace, archived = self._workspace(project)
         if session in archived or session not in workspace["sessionIds"]:
@@ -243,6 +246,10 @@ class DshAdapter:
             raise RuntimeError("DSH delivery requires a HarnessRoom message marker on the first line.")
         if len(text.encode("utf-16-le")) > 8000:
             raise RuntimeError("DSH ingress accepts up to 4,000 UTF-16 units per message, including the HarnessRoom header.")
+        if (self.home / "harnessroom-web.json").is_file():
+            request = marker.removeprefix("[HarnessRoom message ").removesuffix("]")
+            self._web_chat("/prompt", project, session, request, text)
+            return request
         first_lines = self._first_message_lines(session)
         if self._blank_attempts.get(session) in first_lines:
             self._blank_attempts.pop(session, None)
