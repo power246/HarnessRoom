@@ -1,12 +1,15 @@
 # HarnessRoom 助手手册
 
-HarnessRoom 让不同 AI 助手的原生会话互相派活、直接提问，并把结果送回发起会话。当前仓库只有 Markdown 文档和 Git 忽略规则。应用语言、运行时和存储方案尚未定案。
+HarnessRoom 让不同 AI 助手的原生会话互相派活、直接提问，并把结果送回发起会话。桥使用 Python 3.11+ 标准库和本地 SQLite。适配器接入 Codex App Server、DSH 桌面的 AstrBot ingress、AstrBot ChatUI 和 Antigravity 桌面的 Sidecar。
 
 ## 可执行命令
 
-从项目根目录用 PowerShell 运行。当前可检查文档；首次加入应用代码时，在这里补上实际可用的启动和测试命令。
+从项目根目录用 PowerShell 运行。启动前按 [README](README.md) 生成本地配置并填写适配器选项。
 
 ```powershell
+python -m harnessroom serve
+python -m unittest discover -s tests -v
+
 # 检查两份公开文档中的相对 Markdown 文件链接，目标缺失时会报错
 Select-String -Path README.md,AGENTS.md -Pattern '\]\((?![a-z]+:|#)([^)#]+\.md)(?:#[^)]*)?\)' -AllMatches |
     ForEach-Object { $_.Matches } |
@@ -16,13 +19,16 @@ Select-String -Path README.md,AGENTS.md -Pattern '\]\((?![a-z]+:|#)([^)#]+\.md)(
 ## 核心代码约定
 
 - 每种 harness 的项目查找、会话创建与续接放在各自的适配器里。派发者决定复用或新建会话，桥按宿主返回的会话 ID 投递。
+- 会话工具从宿主取得发件身份。DSH 插件读取执行上下文的会话编号，Codex MCP 读取调用元数据的 `threadId`，AstrBot 读取 WebChat 事件，Antigravity MCP 使用配置绑定的会话。四端的房间操作都校验成员身份。新增操作时同步宿主工具的参数与帮助。
 - 分工默认是偏好，只有用户明确写了“必须”才强制。接单后按房间里的实际负责人直接联系，按任务的回信地址交付。
-- 跨端消息保留发送者和原文。只有需要处理消息的会话才唤醒。用户在一端解决的问题，在下次相关联系或交付时带上结论。
+- 跨端消息保留发送者和原文。只有需要处理消息的会话才唤醒。用 `decision` 记录本地用户决定，桥会把结论带入相关联系和交付。
+- 邀请会话只记录入房通知。群聊原文和每个收件人的待发记录写入同一次 SQLite 事务，提交后由服务投递。多人点名共用一个消息编号，各收件人独立回信、排队和重试。正式任务只有一个负责人。`sent` 表示对应宿主已接受投递，实际生成与桌面可见性按客户端证据核验。
 
 ## 改动与安全边界
 
 - 优先跑通单人 demo，允许替换旧设计。按实际遇到的功能问题添加回执、重试或兼容处理。
 - 沿用宿主的权限审批。与本机相关的内容只写入本地文件，并确保相应文件或目录已列入 `.gitignore`。
+- HTTP 只监听本机回环地址。配置、令牌、房间数据库及测试会话证据放在已忽略的 `.harnessroom/` 或 `design/`。
 
 ## 验证与交付
 

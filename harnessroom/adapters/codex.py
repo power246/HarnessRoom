@@ -1,0 +1,319 @@
+import hashlib
+import json
+import logging
+import os
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from . import RetryLater
+
+
+LOG = logging.getLogger(__name__)
+MESSAGE_MARKER = re.compile(r"\[HarnessRoom message [0-9a-f]+\]")
+
+
+class _RPCError(RuntimeError):
+    def __init__(self, method, error):
+        self.code = error.get("code")
+        super().__init__(f"Codex {method}: {error.get('message', 'unknown error')}")
+
+
+class _AppServer:
+    def __init__(self, executable, codex_home, timeout):
+        env = os.environ.copy()
+        for name in (
+            "CODEX_APP_TOOLS_PIPE_PATH", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+            "CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID",
+            "CODEX_WINDOWS_REGISTERED_CORE", "CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY",
+        ):
+            env.pop(name, None)
+        if codex_home:
+            env["CODEX_HOME"] = str(codex_home)
+        try:
+            self.process = subprocess.Popen(
+                [executable, "app-server", "-c", "thread_unload_delay_secs=0", "--listen", "stdio://"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", env=env,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except OSError as error:
+            raise RuntimeError(f"Cannot start Codex App Server: {error}") from error
+        self.timeout = timeout
+        self.responses = queue.Queue()
+        self.write_lock = threading.Lock()
+        self.ended = threading.Event()
+        self.next_id = 0
+        self.reader = threading.Thread(target=self._receive, daemon=True)
+        self.reader.start()
+        try:
+            self.call("initialize", {
+                "clientInfo": {"name": "harnessroom", "title": "HarnessRoom", "version": "0.1.0"},
+                "capabilities": {"experimentalApi": True},
+            })
+            self._write({"method": "initialized"})
+        except BaseException:
+            self.close()
+            raise
+
+    def _write(self, packet):
+        with self.write_lock:
+            try:
+                self.process.stdin.write(json.dumps(packet) + "\n")
+                self.process.stdin.flush()
+            except (OSError, ValueError) as error:
+                raise RetryLater("Codex App Server connection closed. Check the executable and access to the Codex home.") from error
+
+    def _receive(self):
+        try:
+            for line in self.process.stdout:
+                packet = json.loads(line)
+                method = packet.get("method")
+                if method and "id" in packet:
+                    self._decline_unattended_request(packet)
+                elif method == "turn/completed":
+                    thread_id = packet["params"]["threadId"]
+                    status = packet["params"]["turn"]["status"]
+                    if status != "completed":
+                        LOG.warning("Codex turn %s for %s; inspect the native conversation", status, thread_id)
+                    self._write({"id": f"release-{thread_id}", "method": "thread/unsubscribe",
+                                 "params": {"threadId": thread_id}})
+                elif type(packet.get("id")) is int:
+                    self.responses.put(packet)
+        except (OSError, ValueError, RuntimeError) as error:
+            LOG.debug("Codex App Server reader ended: %s", error)
+        finally:
+            self.ended.set()
+            self.responses.put(None)
+
+    def _decline_unattended_request(self, packet):
+        method = packet["method"]
+        LOG.warning("Codex requested %s in a bridge-run turn; inspect the request in Codex", method)
+        responses = {
+            "item/commandExecution/requestApproval": {"decision": "decline"},
+            "item/fileChange/requestApproval": {"decision": "decline"},
+            "item/permissions/requestApproval": {"permissions": {}, "scope": "turn"},
+        }
+        response = {"id": packet["id"]}
+        if method in responses:
+            response["result"] = responses[method]
+        else:
+            response["error"] = {"code": -32601, "message": "Native user interaction requires the Codex client"}
+        self._write(response)
+
+    def call(self, method, params):
+        self.next_id += 1
+        request_id = self.next_id
+        self._write({"id": request_id, "method": method, "params": params})
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                packet = self.responses.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty as error:
+                raise RetryLater(f"Codex did not answer {method} before the timeout") from error
+            if packet is None:
+                raise RetryLater(f"Codex App Server stopped during {method}; check access to the desktop Codex home")
+            if packet["id"] == request_id:
+                if "error" in packet:
+                    raise _RPCError(method, packet["error"])
+                return packet["result"]
+
+    def close(self):
+        with self.write_lock:
+            self.process.stdin.close()
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.reader.join(timeout=1)
+        self.process.stdout.close()
+
+
+class CodexAdapter:
+    """Serialize native requests while one App Server runs accepted turns independently."""
+
+    name = "codex"
+
+    def __init__(self, executable=None, codex_home=None, timeout=30):
+        self.executable = executable or os.environ.get("CODEX_APP_RUNTIME_CLI_PATH") or shutil.which("codex") or "codex"
+        self.codex_home = codex_home
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._server = None
+        self._new_sessions = {}
+
+    def _client(self):
+        if self._server is None or self._server.ended.is_set():
+            if self._server is not None:
+                self._server.close()
+                self._new_sessions.clear()
+            self._server = _AppServer(self.executable, self.codex_home, self.timeout)
+        return self._server
+
+    def close(self):
+        with self._lock:
+            if self._server is not None:
+                self._server.close()
+                self._server = None
+            self._new_sessions.clear()
+
+    @staticmethod
+    def _path(project):
+        path = Path(project)
+        if not path.is_absolute():
+            raise RuntimeError("Codex requires an absolute local project path")
+        return path.resolve()
+
+    @staticmethod
+    def _pages(client, method, params):
+        cursor = None
+        while True:
+            page = client.call(method, {**params, "cursor": cursor, "limit": 50})
+            yield from page["data"]
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return
+
+    def _projects(self, client):
+        try:
+            for project in self._pages(client, "project/list", {}):
+                for root in project["roots"]:
+                    path = str(self._path(root["path"]))
+                    yield {"project": path, "path": path, "label": project["name"], "project_id": project["id"]}
+        except _RPCError as error:
+            if error.code != -32601:
+                raise
+            seen = set()
+            for thread in self._threads(client):
+                path = self._path(thread["cwd"])
+                if path not in seen:
+                    seen.add(path)
+                    yield {"project": str(path), "path": str(path), "label": path.name or str(path)}
+
+    def projects(self):
+        with self._lock:
+            return list(self._projects(self._client()))
+
+    def _project_id(self, client, path):
+        matches = {
+            item["project_id"] for item in self._projects(client)
+            if "project_id" in item and self._path(item["path"]) == path
+        }
+        if len(matches) > 1:
+            raise RuntimeError(f"Several Codex projects use {path}; choose a unique project in Codex")
+        return next(iter(matches), None)
+
+    def create_project(self, path, label=None):
+        project = self._path(path)
+        if not project.is_dir():
+            raise RuntimeError(f"Codex project folder does not exist: {project}")
+        with self._lock:
+            client = self._client()
+            if self._project_id(client, project) is None:
+                key = hashlib.sha256(os.path.normcase(str(project)).encode("utf-8")).hexdigest()
+                try:
+                    client.call("project/create", {
+                        "idempotencyKey": f"harnessroom-{key}", "name": label or project.name or str(project),
+                        "roots": [{"path": str(project)}],
+                    })
+                except _RPCError as error:
+                    if error.code == -32601:
+                        raise RuntimeError("This Codex version requires adding the folder in the desktop project picker") from error
+                    raise
+        return str(project)
+
+    def _threads(self, client, **filters):
+        return self._pages(client, "thread/list", {
+            "sourceKinds": ["cli", "vscode", "appServer"], "modelProviders": [], **filters,
+        })
+
+    def sessions(self, project):
+        path = self._path(project)
+        with self._lock:
+            threads = {thread["id"]: thread for thread in self._threads(self._client(), cwd=str(path))}
+            for session, thread in self._new_sessions.items():
+                if self._path(thread["cwd"]) == path:
+                    threads.setdefault(session, thread)
+            return [
+                {"session": thread["id"], "title": thread.get("name") or thread.get("preview") or thread["id"],
+                 "summary": thread.get("preview", "")}
+                for thread in threads.values()
+            ]
+
+    def create_session(self, project, title):
+        path = self._path(project)
+        if not path.is_dir():
+            raise RuntimeError(f"Codex project folder does not exist: {path}")
+        with self._lock:
+            client = self._client()
+            project_id = self._project_id(client, path)
+            params = {"cwd": str(path), "ephemeral": False}
+            if project_id is not None:
+                params["projectId"] = project_id
+            thread = client.call("thread/start", params)["thread"]
+            self._verify_target(thread, path, thread["id"])
+            if project_id is not None and thread.get("projectId") != project_id:
+                raise RuntimeError("Codex did not associate the new session with the requested project")
+            client.call("thread/name/set", {"threadId": thread["id"], "name": title})
+            self._new_sessions[thread["id"]] = {**thread, "name": title}
+            return thread["id"]
+
+    def _verify_target(self, thread, path, session):
+        if thread["id"] != session or self._path(thread["cwd"]) != path:
+            raise RuntimeError("Codex returned a session outside the requested project")
+
+    def _already_received(self, client, session, text):
+        marker = text.partition("\n")[0]
+        if not MESSAGE_MARKER.fullmatch(marker):
+            return False
+
+        def contains_marker(turns):
+            return any(
+                entry["text"].partition("\n")[0] == marker
+                for turn in turns for item in turn["items"] if item["type"] == "userMessage"
+                for entry in item["content"] if entry["type"] == "text"
+            )
+
+        turns = self._pages(client, "thread/turns/list", {"threadId": session, "itemsView": "full"})
+        try:
+            return contains_marker(turns)
+        except _RPCError as error:
+            if error.code != -32601:
+                raise
+            history = client.call("thread/read", {"threadId": session, "includeTurns": True})["thread"]["turns"]
+            return contains_marker(history)
+
+    def deliver(self, project, session, text):
+        path = self._path(project)
+        params = {"threadId": session}
+        with self._lock:
+            client = self._client()
+            try:
+                thread = self._new_sessions.get(session)
+                fresh = thread is not None
+                if not fresh:
+                    thread = client.call("thread/read", {**params, "includeTurns": False})["thread"]
+                self._verify_target(thread, path, session)
+                if self._already_received(client, session, text):
+                    self._new_sessions.pop(session, None)
+                    return
+                if thread.get("status", {}).get("type") == "active":
+                    raise RetryLater("Codex is still running this session")
+                if not fresh:
+                    thread = client.call("thread/resume", {**params, "excludeTurns": True})["thread"]
+                    self._verify_target(thread, path, session)
+                    if thread.get("status", {}).get("type") == "active":
+                        raise RetryLater("Codex is still running this session")
+                client.call("turn/start", {**params, "input": [{"type": "text", "text": text}]})
+                self._new_sessions.pop(session, None)
+            except _RPCError as error:
+                if any(phrase in str(error).lower() for phrase in (
+                    "already has an active writer", "already has an active turn", "turn is already in progress",
+                )):
+                    raise RetryLater(f"{error}. Close or release the original session before retrying") from error
+                raise

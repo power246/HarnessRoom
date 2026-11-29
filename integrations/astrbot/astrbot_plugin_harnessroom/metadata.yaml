@@ -1,0 +1,8 @@
+name: astrbot_plugin_harnessroom
+display_name: HarnessRoom
+desc: Connect native WebChat projects to a local HarnessRoom bridge.
+version: 0.1.0
+author: HarnessRoom
+astrbot_version: ">=4.29.4"
+support_platforms:
+  - webchat

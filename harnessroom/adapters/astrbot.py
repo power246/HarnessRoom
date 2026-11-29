@@ -1,0 +1,240 @@
+"""AstrBot's native ChatUI projects, WebChat sessions, and detached chat runs."""
+
+import http.client
+import json
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import quote, urlencode, urlsplit
+
+from . import RetryLater
+
+
+class _Unauthorized(RuntimeError):
+    pass
+
+
+class AstrBotAdapter:
+    """Operate in the same Dashboard account that can reopen the WebChat sessions."""
+
+    name = "astrbot"
+
+    def __init__(self, url, *, credentials_file=None, token_file=None):
+        address = urlsplit(url)
+        if (
+            address.scheme != "http" or address.hostname not in {"127.0.0.1", "::1", "localhost"}
+            or address.username or address.password or address.path.rstrip("/")
+            or address.query or address.fragment
+        ):
+            raise ValueError("AstrBot requires a loopback Dashboard HTTP URL.")
+        if bool(credentials_file) == bool(token_file):
+            raise ValueError("Configure one of AstrBot credentials_file or token_file.")
+        self.host = address.hostname
+        self.port = address.port
+        self.credentials_file = Path(credentials_file).expanduser() if credentials_file else None
+        self.token_file = Path(token_file).expanduser() if token_file else None
+        self._token = None
+
+    @contextmanager
+    def _http(self, method, route, body=None, token=None):
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=15)
+        headers = {}
+        payload = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            connection.request(method, route, payload, headers)
+            response = connection.getresponse()
+            if response.status == 401:
+                raise _Unauthorized("AstrBot rejected the Dashboard credentials.")
+            if response.status >= 500:
+                raise RetryLater(f"AstrBot Dashboard is unavailable (HTTP {response.status}).")
+            if response.status >= 400:
+                raise RuntimeError(f"AstrBot rejected the Dashboard request (HTTP {response.status}).")
+            yield response
+        except (OSError, http.client.HTTPException) as exc:
+            raise RetryLater("Cannot reach the local AstrBot Dashboard.") from exc
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _data(response):
+        try:
+            value = json.load(response)
+        except ValueError as exc:
+            raise RuntimeError("AstrBot did not return a Dashboard JSON response.") from exc
+        if not isinstance(value, dict) or value.get("status") != "ok":
+            message = value.get("message") if isinstance(value, dict) else None
+            raise RuntimeError(f"AstrBot Dashboard request failed: {message or 'unexpected response'}.")
+        return value.get("data")
+
+    def _auth_token(self):
+        if self.token_file:
+            token = self.token_file.read_text(encoding="utf-8-sig").strip()
+            if not token or "\n" in token or "\r" in token:
+                raise RuntimeError("AstrBot token_file must contain a Dashboard session token.")
+            return token
+        if not self._token:
+            try:
+                credentials = json.loads(self.credentials_file.read_text(encoding="utf-8-sig"))
+                username, password = credentials["username"], credentials["password"]
+            except (TypeError, ValueError, KeyError) as exc:
+                raise RuntimeError("AstrBot credentials_file needs a username and password.") from exc
+            if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
+                raise RuntimeError("AstrBot credentials_file needs a username and password.")
+            with self._http("POST", "/api/auth/login", {"username": username, "password": password}) as response:
+                account = self._data(response)
+            self._token = account.get("token") if isinstance(account, dict) else None
+            if not self._token:
+                raise RuntimeError("Log in to the AstrBot Dashboard and finish account setup.")
+        return self._token
+
+    @contextmanager
+    def _authorized(self, method, route, body=None):
+        for attempt in range(2):
+            token = self._auth_token()
+            try:
+                with self._http(method, f"/api/v1{route}", body, token) as response:
+                    yield response
+                return
+            except _Unauthorized:
+                if attempt or self.token_file:
+                    raise
+                self._token = None
+
+    def _request(self, method, route, body=None):
+        with self._authorized(method, route, body) as response:
+            return self._data(response)
+
+    @staticmethod
+    def _path(path):
+        candidate = Path(path).expanduser()
+        if not candidate.is_absolute():
+            raise ValueError("AstrBot requires an absolute project directory.")
+        return candidate.resolve()
+
+    def projects(self):
+        return [
+            {
+                "project": str(self._path(row["resolved_workspace_path"])),
+                "label": row["title"],
+                "project_id": row["project_id"],
+            }
+            for row in self._request("GET", "/chat/projects")
+            if row.get("workspace_type") == "custom" and row.get("resolved_workspace_path")
+        ]
+
+    def _find_project(self, path):
+        matches = [row for row in self.projects() if self._path(row["project"]) == path]
+        if len(matches) > 1:
+            raise RuntimeError("Several AstrBot ChatUI projects use this directory; keep one mapping.")
+        return matches[0] if matches else None
+
+    def _need_project(self, project):
+        found = self._find_project(self._path(project))
+        if not found:
+            raise RuntimeError("AstrBot project not found. Associate this directory with a ChatUI project.")
+        return found
+
+    def create_project(self, path, label=None):
+        path = self._path(path)
+        if not path.is_dir():
+            raise ValueError("AstrBot requires an existing project directory.")
+        if not self._find_project(path):
+            self._request(
+                "POST", "/chat/projects",
+                {"title": label or path.name, "workspace_type": "custom", "workspace_path": str(path)},
+            )
+        return str(path)
+
+    def sessions(self, project):
+        project_id = quote(self._need_project(project)["project_id"], safe="")
+        return [
+            {"session": row["session_id"], "title": row.get("display_name") or row["session_id"]}
+            for row in self._request("GET", f"/chat/projects/{project_id}/sessions")
+            if row.get("platform_id") == "webchat"
+        ]
+
+    def create_session(self, project, title):
+        project_id = quote(self._need_project(project)["project_id"], safe="")
+        session = self._request("GET", "/chat/sessions/new?platform_id=webchat")["session_id"]
+        session_uri = quote(session, safe="")
+        self._request("PATCH", f"/chat/sessions/{session_uri}", {"display_name": title})
+        self._request("POST", f"/chat/projects/{project_id}/sessions/{session_uri}")
+        return session
+
+    def session_details(self, session, *, page=1, page_size=100):
+        query = urlencode({"page": page, "page_size": page_size})
+        return self._request("GET", f"/chat/sessions/{quote(session, safe='')}?{query}")
+
+    @staticmethod
+    def _message_seen(history, marker):
+        for record in history:
+            content = record.get("content")
+            if isinstance(content, str):
+                content = json.loads(content)
+            if isinstance(content, dict) and content.get("type") == "user":
+                for part in content.get("message") or []:
+                    if isinstance(part, dict) and part.get("text", "").partition("\n")[0] == marker:
+                        return True
+        return False
+
+    def deliver(self, project, session, text):
+        project_id = self._need_project(project)["project_id"]
+        marker = text.partition("\n")[0]
+        page = 1
+        while True:
+            details = self.session_details(session, page=page)
+            if (
+                (details.get("project") or {}).get("project_id") != project_id
+                or (details.get("session") or {}).get("platform_id") != "webchat"
+            ):
+                raise RuntimeError("The native WebChat session does not belong to this AstrBot project.")
+            if self._message_seen(details.get("history", []), marker):
+                return
+            if details.get("active_runs") or details.get("is_running"):
+                raise RetryLater("AstrBot WebChat still has an active turn.")
+            if not details.get("has_more"):
+                break
+            page += 1
+
+        with self._authorized("POST", "/chat", {"session_id": session, "message": text}) as response:
+            if response.headers.get_content_type() != "text/event-stream":
+                self._data(response)
+                raise RuntimeError("AstrBot did not acknowledge a native chat run.")
+            for line in response:
+                if line.startswith(b"data:"):
+                    data = json.loads(line[5:])
+                    if data.get("type") == "session_id" and data.get("session_id") == session:
+                        return
+                    break
+            raise RetryLater("AstrBot's native run acknowledgement was interrupted.")
+
+    @staticmethod
+    def prompt_help(message):
+        room = message["room"]
+        task = message["task"]
+
+        def tool(operation, arguments):
+            return f"harnessroom(operation={operation!r}, arguments={json.dumps(arguments)})"
+
+        lines = [
+            "Use the native harnessroom tool in this AstrBot WebChat session.",
+            "Find the room's native participants and correspondence:",
+            tool("room", {"room": room}),
+            "Reply if the sender needs an answer. Replace REPLY with your answer:",
+            tool("post", {"room": room, "reply_to": message["id"], "text": "REPLY"}),
+        ]
+        if message["kind"] == "dispatch":
+            lines.extend([
+                "Ask questions directly with send and the relevant participant's native address.",
+                "For a decision given directly in this chat, record it with decision.",
+                tool("decision", {"room": room, "task": task, "text": "USER DECISION"}),
+                "Send completed work to your direct initiator with deliver. Replace RESULT and choose the outcome:",
+                tool("deliver", {"room": room, "task": task, "outcome": "complete", "text": "RESULT"}),
+            ])
+        if message["kind"] == "delivery":
+            lines.append("Use the delivery to continue your work in this original session.")
+        return lines

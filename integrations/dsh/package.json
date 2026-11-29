@@ -1,0 +1,9 @@
+{
+  "name": "dsh-harnessroom",
+  "version": "0.1.0",
+  "description": "Collaborate in HarnessRoom from the current DSH session.",
+  "type": "module",
+  "main": "./index.js",
+  "files": ["index.js", "cordis.patch.yml"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}
