@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>HarnessRoom · 房间</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <section id="login" hidden>
+      <form id="connect" class="welcome">
+        <div class="brand"><b>H</b>HarnessRoom</div>
+        <h1>连接本机房间</h1>
+        <label
+          >本机配置中的 token<input type="password" name="token" required autocomplete="off" /></label
+        ><button class="primary">连接</button>
+        <p role="alert" id="login-error"></p>
+      </form>
+    </section>
+    <div id="app" hidden>
+      <aside id="sidebar">
+        <div class="brand"><b>H</b>HarnessRoom</div>
+        <div class="section-title">
+          <h2>房间</h2>
+          <button id="new-room" title="新建房间" aria-label="新建房间">＋</button>
+        </div>
+        <nav id="rooms" aria-label="房间列表"></nav>
+        <div id="member-section" hidden>
+          <div class="section-title">
+            <h2>房间成员</h2>
+            <button id="graph">对话关系</button>
+          </div>
+          <div id="members"></div>
+        </div>
+      </aside>
+      <main>
+        <header>
+          <button id="menu" aria-label="切换房间列表">☰</button>
+          <h1 id="title">房间</h1>
+          <div class="actions">
+            <button id="search">搜索</button><button id="invite">＋ 邀请</button>
+          </div>
+        </header>
+        <div class="tabs">
+          <button id="chat-tab" aria-pressed="true">聊天</button
+          ><button id="board-tab" aria-pressed="false">看板</button>
+        </div>
+        <p id="notice" role="status" hidden></p>
+        <section id="empty" hidden>
+          <h2>还没有房间</h2>
+          <button id="first-room" class="primary">新建房间</button>
+        </section>
+        <section id="chat" hidden>
+          <div id="feed" tabindex="0" aria-label="聊天记录">
+            <button id="older" hidden>更早的消息</button>
+            <div id="messages"></div>
+          </div>
+          <form id="composer">
+            <label for="body" class="sr">消息</label
+            ><textarea id="body" rows="2" placeholder="写消息…" required></textarea>
+            <div id="quote"></div>
+            <div class="compose-actions">
+              <button type="button" id="mention">@ 选助手</button><span id="to">房间成员可见</span
+              ><button class="primary" id="send">发送</button>
+            </div>
+          </form>
+        </section>
+        <section id="board" hidden>
+          <div class="board-tools"><button id="assign" class="primary">＋ 派任务</button></div>
+          <div id="columns"></div>
+        </section>
+      </main>
+    </div>
+    <dialog id="dialog" aria-labelledby="dialog-title">
+      <div class="dialog-header">
+        <h2 id="dialog-title"></h2>
+        <button id="close" aria-label="关闭">×</button>
+      </div>
+      <div id="dialog-body"></div>
+    </dialog>
+  </body>
+</html>

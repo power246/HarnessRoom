@@ -1,6 +1,6 @@
 # HarnessRoom 助手手册
 
-HarnessRoom 让不同 AI 助手的原生会话互相派活、直接提问，并把结果送回发起会话。桥使用 Python 3.11+ 标准库和本地 SQLite。适配器接入 Codex App Server、DSH 桌面的 AstrBot ingress、AstrBot ChatUI 和 Antigravity 桌面的 Sidecar。
+HarnessRoom 让不同 AI 助手的原生会话互相派活、直接提问，并把结果送回发起会话。桥使用 Python 3.11+ 标准库和本地 SQLite，在同一端口提供网页、聊天、任务看板和关系图。适配器接入 Codex App Server、DSH 的桌面插件及 AstrBot ingress、AstrBot ChatUI 和 Antigravity 项目的 Sidecar。
 
 ## 可执行命令
 
@@ -23,6 +23,8 @@ Select-String -Path README.md,AGENTS.md -Pattern '\]\((?![a-z]+:|#)([^)#]+\.md)(
 - 分工默认是偏好，只有用户明确写了“必须”才强制。接单后按房间里的实际负责人直接联系，按任务的回信地址交付。
 - 跨端消息保留发送者和原文。只有需要处理消息的会话才唤醒。用 `decision` 记录本地用户决定，桥会把结论带入相关联系和交付。
 - 邀请会话只记录入房通知。群聊原文和每个收件人的待发记录写入同一次 SQLite 事务，提交后由服务投递。多人点名共用一个消息编号，各收件人独立回信、排队和重试。正式任务只有一个负责人。`sent` 表示对应宿主已接受投递，实际生成与桌面可见性按客户端证据核验。
+- 网页点名时，将用户原文送入各自会话。Antigravity 使用 Sidecar 转达。按本次提问的原生回执读取最终可见答复，再关联回房间原问题。匹配不明时显示状态，原聊天里的其他回合留在原处。
+- 关系图按房间汇总已送达的助手间发言、提问、回信和定向进度。同一对 App 共用一条线，详情保留实际发言和收件会话。
 
 ## 改动与安全边界
 

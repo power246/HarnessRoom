@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-from . import RetryLater
+from . import RetryLater, Unconfirmed
 
 
 _BINDING_PREFIX = "harnessroom:FriendMessage:"
@@ -108,8 +108,8 @@ class DshAdapter:
         return sessions
 
     @contextmanager
-    def _request(self, path, payload=None):
-        beacon = _read_object(self.home / "astrbot-ingress.json")
+    def _request(self, path, payload=None, beacon_file="astrbot-ingress.json"):
+        beacon = _read_object(self.home / beacon_file)
         url = urlsplit(beacon.get("url", ""))
         token = beacon.get("token")
         if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1", "localhost"}
@@ -122,11 +122,16 @@ class DshAdapter:
         if payload is not None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
+        connected = False
         try:
+            connection.connect()
+            connected = True
             connection.request("GET" if body is None else "POST", path, body, headers)
             response = connection.getresponse()
             yield response
         except (OSError, http.client.HTTPException) as exc:
+            if connected and path == "/prompt":
+                raise Unconfirmed("DSH 的发送回执中断，请在原聊天核对。") from exc
             raise RetryLater("The local DSH desktop ingress is unavailable or timed out.") from exc
         finally:
             connection.close()
@@ -207,6 +212,27 @@ class DshAdapter:
         rows = self._projections(session)
         first = (_projection(rows, "titleInput") or {}).get("first") or {}
         return first.get("text", "").splitlines()[:2]
+
+    def _web_chat(self, operation, project, session, request, text=None):
+        if not (self.home / "harnessroom-web.json").is_file():
+            raise RuntimeError("请在 DSH 插件页启用新版 HarnessRoom，再点重试。")
+        payload = dict(project=project, sessionId=session, requestId=request, text=text)
+        with self._request(operation, payload, "harnessroom-web.json") as response:
+            if response.status == 409:
+                raise RetryLater("DSH 正在处理上一条消息。")
+            if response.status == 504 and operation == "/prompt":
+                raise Unconfirmed("DSH 未确认这次提问，请在原聊天核对。")
+            result = self._json(response)
+            if response.status >= 400:
+                raise RuntimeError(result.get("error") or "DSH 拒绝了请求。")
+            return result
+
+    def start_chat(self, project, session, text, request):
+        self._web_chat("/prompt", project, session, request, text)
+        return request
+
+    def chat_reply(self, project, session, cursor, text):
+        return self._web_chat("/reply", project, session, cursor).get("answer")
 
     def deliver(self, project, session, text):
         workspace, archived = self._workspace(project)

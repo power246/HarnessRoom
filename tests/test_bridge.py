@@ -1,7 +1,7 @@
 import json
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from harnessroom.adapters import RetryLater
@@ -77,6 +77,61 @@ class BridgeTest(unittest.TestCase):
                 mcp.invoke(config, None, params)
             mcp.invoke(config, "antigravity:bound", {**params, "_meta": {"threadId": thread}})
             request.assert_called_with(config, "rooms", {"sender": "antigravity:bound"})
+
+    def test_web_request_replay_and_native_reply_correlation(self):
+        self.flush()
+        web = self.bridge.web
+        text = "原文\n12 × 7"
+        args = {"request": str(uuid4()), "text": text, "targets": ["codex:frontend", "dsh:backend"]}
+        first = web.send(self.room, args)["id"]
+        self.assertEqual(web.send(self.room, args)["id"], first)
+        with self.assertRaises(ValueError):
+            web.send(self.room, {**args, "text": "另一条"})
+        second = web.send(self.room, {**args, "request": str(uuid4())})["id"]
+        self.assertNotEqual(second, first)
+        for host in (self.codex, self.dsh):
+            host.start_chat = Mock(side_effect=lambda project, session, body, request: request)
+            host.chat_reply = Mock(side_effect=lambda project, session, cursor, body: "答复 " + cursor)
+        self.flush()
+        while web.collect_one():
+            pass
+        for host, session in [(self.codex, "frontend"), (self.dsh, "backend")]:
+            self.assertEqual([c.args for c in host.start_chat.call_args_list],
+                             [(self.project, session, text, first), (self.project, session, text, second)])
+        for question in (first, second):
+            thread = self.bridge.history(self.room, "codex:owner", message=question)
+            self.assertEqual({m["sender"] for m in thread[1:]}, set(args["targets"]))
+            self.assertTrue(all(m["reply_to"] == question and m["body"] == "答复 " + question
+                                and not m["deliveries"] for m in thread[1:]))
+        self.assertEqual(web.relations(self.room)["pairs"], [])
+
+    def test_graph_uses_each_successful_recipient_and_preserves_direction(self):
+        self.flush()
+        self.dsh.error = RetryLater("busy")
+        q = self.bridge.post(self.room, "codex:owner", "请核对", ["codex:frontend", "dsh:backend"])
+        self.flush()
+        self.assertEqual(self.bridge.web.relations(self.room)["pairs"], [])
+        self.dsh.error = None
+        self.bridge.retry(q["id"])
+        self.flush()
+        self.bridge.post(self.room, "dsh:backend", "核对好了", reply_to=q["id"])
+        self.flush()
+        graph = self.bridge.web.relations(self.room, ["dsh", "codex"])
+        self.assertEqual(graph["pairs"], [("codex", "dsh")])
+        self.assertEqual([(r["sender"], r["target"], r["body"]) for r in graph["messages"]], [
+            ("codex:owner", "dsh:backend", "请核对"), ("dsh:backend", "codex:owner", "核对好了"),
+        ])
+
+    def test_web_send_validates_room_and_all_targets_before_writing(self):
+        web = self.bridge.web
+        args = {"room": self.room, "request": str(uuid4()), "text": "原文", "targets": ["dsh:backend", "dsh:other"]}
+        with self.assertRaisesRegex(ValueError, "member"):
+            web.operate("send", args)
+        self.assertEqual(self.bridge.search(self.room, "codex:owner", "原文"), [])
+        other = Bridge(self.bridge.database, [self.codex], allowed_project=self.root.parent)
+        self.assertEqual(other.web.operate("rooms", {})["rooms"], [])
+        with self.assertRaises(ValueError):
+            other.web.operate("snapshot", {"room": self.room})
 
     def test_peers_exchange_original_text_and_targeted_decision(self):
         self.flush()

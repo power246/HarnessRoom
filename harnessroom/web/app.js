@@ -1,0 +1,794 @@
+'use strict'
+const $ = (id) => document.getElementById(id)
+const names = { codex: 'Codex', dsh: 'DSH', astrbot: 'AstrBot', antigravity: 'Antigravity' }
+const user = 'local:user'
+let token = sessionStorage.getItem('harnessroom.token') || ''
+let rooms = [],
+  hosts = [],
+  room = null,
+  view = 'chat',
+  snapshot = {},
+  items = [],
+  states = [],
+  mentions = new Set(),
+  quote = null
+let drafts = new Map(),
+  older = false,
+  pendingRequest = null,
+  refreshing = false,
+  epoch = 0,
+  dialogVersion = 0
+function el(tag, content, cls) {
+  const node = document.createElement(tag)
+  if (content !== undefined) node.textContent = content
+  if (cls) node.className = cls
+  return node
+}
+function button(label, fn, cls) {
+  const node = el('button', label, cls)
+  node.type = 'button'
+  node.onclick = () => run(fn)
+  return node
+}
+function run(fn) {
+  return Promise.resolve()
+    .then(fn)
+    .catch((error) => report(error.message))
+}
+function report(message = '') {
+  if ($('dialog').open && message) {
+    let error = $('dialog-body').querySelector('.error')
+    if (!error) {
+      error = el('p', '', 'error')
+      error.setAttribute('role', 'alert')
+      $('dialog-body').prepend(error)
+    }
+    error.textContent = message
+    return
+  }
+  $('notice').textContent = message
+  $('notice').hidden = !message
+}
+async function api(name, args = {}) {
+  const r = await fetch('/ui/' + name, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(args),
+  })
+  if (r.status === 401) {
+    sessionStorage.removeItem('harnessroom.token')
+    $('dialog').close()
+    $('app').hidden = true
+    $('login').hidden = false
+    throw Error('连接失败，请核对本机配置中的 token。')
+  }
+  const data = await r.json()
+  if (!r.ok) throw Error(data.error || '请求失败')
+  return data
+}
+function action(name, args = {}) {
+  return api(name, { room: room.id, ...args })
+}
+function host(addr) {
+  return addr.split(':')[0]
+}
+function memberName(addr) {
+  if (addr === user) return '我'
+  if (!addr) return ''
+  const all = snapshot.members || []
+  const base = (m) => {
+    const title = m.name || m.role || m.title || ''
+    return (
+      (names[host(m.address)] || host(m.address)) +
+      ' - ' +
+      (title === m.address ||
+      title === m.address.slice(m.address.indexOf(':') + 1) ||
+      /^[\da-f-]{30,}$/i.test(title)
+        ? '尚未分工'
+        : title || '尚未分工')
+    )
+  }
+  const m = all.find((m) => m.address === addr)
+  if (!m) return names[host(addr)] || '助手'
+  const matches = all.filter((x) => base(x) === base(m)),
+    i = matches.indexOf(m)
+  return base(m) + (i > 0 ? '（' + (i + 1) + '）' : '')
+}
+function picker(list, labelFn, valueFn) {
+  const select = el('select')
+  for (const x of list) {
+    const opt = el('option', labelFn(x))
+    opt.value = valueFn(x)
+    select.append(opt)
+  }
+  return select
+}
+function field(title, control) {
+  const node = el('label', title)
+  node.append(control)
+  return node
+}
+function modal(title) {
+  dialogVersion++
+  $('dialog-title').textContent = title
+  $('dialog-body').replaceChildren()
+  if (!$('dialog').open) $('dialog').showModal()
+  return $('dialog-body')
+}
+function close() {
+  if ($('dialog').open) $('dialog').close()
+}
+function setView(next) {
+  view = next
+  $('chat-tab').setAttribute('aria-pressed', view === 'chat')
+  $('board-tab').setAttribute('aria-pressed', view === 'board')
+  $('chat').hidden = !room || view !== 'chat'
+  $('board').hidden = !room || view !== 'board'
+}
+function sidebar() {
+  $('rooms').replaceChildren(
+    ...rooms.map((r) => {
+      const b = button(r.project, () => openRoom(r))
+      b.setAttribute('aria-current', r.id === room?.id)
+      return b
+    }),
+  )
+  $('members').replaceChildren(
+    ...(snapshot.members || [])
+      .filter((m) => m.address !== user)
+      .map((m) => {
+        const b = button(memberName(m.address), () => {
+          setView('chat')
+          toggle(m.address)
+          $('sidebar').classList.remove('open')
+          $('body').focus()
+        })
+        b.setAttribute('aria-pressed', mentions.has(m.address))
+        return b
+      }),
+  )
+}
+function toggle(addr) {
+  if (mentions.has(addr)) mentions.delete(addr)
+  else mentions.add(addr)
+  composeState()
+}
+function composeState() {
+  $('to').textContent = mentions.size
+    ? [...mentions].map(memberName).join('、') + ' · 房间成员可见'
+    : '房间成员可见'
+  $('quote').replaceChildren()
+  if (quote)
+    $('quote').append(
+      '继续问 ' + memberName(quote.sender) + ' ',
+      button('取消引用', () => {
+        quote = null
+        composeState()
+      }),
+    )
+  sidebar()
+}
+async function connect() {
+  const data = await api('rooms')
+  sessionStorage.setItem('harnessroom.token', token)
+  rooms = data.rooms
+  hosts = data.hosts
+  $('login').hidden = true
+  $('app').hidden = false
+  const wanted = rooms.find((r) => r.id === location.hash.slice(1)) || rooms[0]
+  await openRoom(wanted || null)
+}
+async function openRoom(next) {
+  if (room) drafts.set(room.id, { text: $('body').value, mentions: [...mentions], quote })
+  epoch++
+  room = next
+  snapshot = {}
+  items = []
+  states = []
+  pendingRequest = null
+  $('sidebar').classList.remove('open')
+  report()
+  close()
+  $('title').textContent = room?.project || '房间'
+  $('empty').hidden = !!room
+  $('member-section').hidden = !room
+  for (const id of ['search', 'invite', 'chat-tab', 'board-tab']) $(id).disabled = !room
+  const d = drafts.get(room?.id) || {}
+  mentions = new Set(d.mentions || [])
+  quote = d.quote || null
+  $('body').value = d.text || ''
+  if (room) history.replaceState(null, '', '#' + room.id)
+  setView(view)
+  composeState()
+  $('messages').replaceChildren()
+  $('columns').replaceChildren()
+  if (room) await refresh(true)
+}
+async function refresh(initial = false) {
+  if (!room || (!initial && refreshing)) return
+  const rev = epoch
+  refreshing = true
+  try {
+    let first = initial
+    do {
+      const query =
+        first || !items.length ? {} : { after: items.at(-1).sequence, visible_from: items[0].sequence }
+      const data = await action('snapshot', query)
+      if (rev !== epoch) return
+      const previous = items.length,
+        stateChanged = JSON.stringify(states) !== JSON.stringify(data.states)
+      const namesChanged = JSON.stringify(snapshot.members) !== JSON.stringify(data.members)
+      const tasksChanged = JSON.stringify(snapshot.tasks) !== JSON.stringify(data.tasks)
+      const atEnd = $('feed').scrollHeight - $('feed').scrollTop - $('feed').clientHeight < 70
+      if (!('after' in query)) {
+        older = data.more
+        items = data.messages
+      } else items.push(...data.messages)
+      snapshot = data
+      states = data.states
+      if (first || namesChanged) composeState()
+      if (first || stateChanged || namesChanged || items.length !== previous) {
+        renderFeed()
+        if (first || atEnd) $('feed').scrollTop = $('feed').scrollHeight
+      }
+      if (first || tasksChanged || stateChanged || namesChanged) renderBoard()
+      if (!('after' in query) || !data.more) break
+      first = false
+    } while (rev === epoch)
+    if ($('notice').dataset.offline) {
+      delete $('notice').dataset.offline
+      report()
+    }
+  } finally {
+    refreshing = false
+  }
+}
+function thread(id) {
+  return action('thread', { message: id }).then((rows) => {
+    const body = modal('原问题和回复')
+    for (const m of rows) body.append(messageRow(m, false))
+  })
+}
+function messageRow(m, actions = true) {
+  if (m.kind === 'join') {
+    const target =
+      m.target || (snapshot.members || []).find((x) => m.body.endsWith('(' + x.address + ')'))?.address
+    return el(
+      'div',
+      target ? memberName(m.sender) + ' 邀请了 ' + memberName(target) : '有新成员加入',
+      'join',
+    )
+  }
+  const box = el('article', undefined, 'msg' + (m.sender === user ? ' mine' : ''))
+  box.dataset.message = m.id
+  const to = (m.deliveries || []).map((d) => memberName(d.target))
+  const types = { dispatch: '派任务', delivery: '交付结果', update: '进度' }
+  box.append(
+    el(
+      'div',
+      memberName(m.sender) +
+        (to.length ? ' → ' + to.join('、') : '') +
+        (types[m.kind] ? ' · ' + types[m.kind] : ''),
+      'who',
+    ),
+  )
+  if (actions && m.reply_to) box.append(button('↳ 查看原问题', () => thread(m.reply_to), 'threadlink'))
+  box.append(el('div', m.body, 'text'))
+  const deliveryStates = states.filter((s) => s.message === m.id)
+  for (const s of deliveryStates) {
+    const issue = s.reply_error || s.error
+    const awaitingReply = s.web_input && s.status === 'sent' && !s.reply
+    if (issue || s.status !== 'sent' || awaitingReply) {
+      const hints = {
+        pending: '等待送达',
+        waiting: '助手正忙',
+        submitting: '正在发送',
+        sent: '等候答复',
+        uncertain: '请在原聊天核对',
+        failed: '没有送达',
+      }
+      const nativeError = issue && /[a-z]{4}/i.test(issue) && !/[\u3400-\u9fff]/.test(issue)
+      let summary = nativeError
+        ? hints[s.status] || '请在原聊天核对'
+        : issue || hints[s.status] || s.status
+      if (issue?.includes('active writer')) summary = '原聊天正被占用，可等它空闲或选另一个聊天'
+      box.append(el('div', memberName(s.target) + ' · ' + summary, 'meta'))
+      if (nativeError) {
+        const details = el('details', undefined, 'meta')
+        details.append(el('summary', '查看原因'), el('span', issue))
+        box.append(details)
+      }
+      if (s.reply_error && !s.reply && actions)
+        box.append(
+          button(
+            '重新读取答复',
+            async () => {
+              await action('reread', { message: m.id, target: s.target })
+              await refresh()
+            },
+            'quiet',
+          ),
+        )
+      if (['failed', 'waiting'].includes(s.status) && actions)
+        box.append(
+          button(
+            '重试',
+            async () => {
+              await action('retry', { message: m.id, target: s.target })
+              await refresh()
+            },
+            'quiet',
+          ),
+        )
+    }
+  }
+  if (actions && m.sender !== user)
+    box.append(
+      button(
+        '继续问',
+        () => {
+          mentions = new Set([m.sender])
+          quote = m
+          composeState()
+          $('body').focus()
+        },
+        'quiet',
+      ),
+    )
+  return box
+}
+function renderFeed() {
+  $('older').hidden = !older
+  $('messages').replaceChildren(...items.map((m) => messageRow(m)))
+  if (!items.length) $('messages').append(el('p', '还没有房间消息', 'hint'))
+}
+const outcomes = { complete: '完成', blocked: '遇到困难', failed: '失败', cancelled: '已取消' }
+function taskState(t) {
+  const s = t.status
+  return s === 'pending' ? 0 : s === 'assigned' ? 1 : 2
+}
+function renderBoard() {
+  const tasks = snapshot.tasks || []
+  $('columns').replaceChildren(
+    ...['等待送达', '已送达', '已有结果'].map((name, i) => {
+      const col = el('section', undefined, 'col'),
+        group = tasks.filter((t) => taskState(t) === i)
+      const h = el('h2', name)
+      h.append(el('small', group.length))
+      col.append(h)
+      for (const t of group) {
+        const b = button('', () => taskDetail(t), 'card')
+        b.append(el('b', t.requirements.trim().split('\n')[0]), el('span', memberName(t.target), 'meta'))
+        if (t.outcome) b.append(el('span', outcomes[t.outcome], 'meta'))
+        if (t.assignment_status === 'failed') b.append(el('span', '任务没送到', 'meta'))
+        if (t.status === 'delivery_pending')
+          b.append(el('span', t.return_status === 'failed' ? '结果没送到' : '结果等待送达', 'meta'))
+        col.append(b)
+      }
+      return col
+    }),
+  )
+}
+function taskDetail(t) {
+  const node = modal('任务详情'),
+    dl = el('dl', '', 'detail')
+  if (t.via_web) node.append(el('p', '由你在网页发起', 'hint'))
+  for (const [k, v] of [
+    ['要做什么', t.requirements],
+    ['谁来做', memberName(t.target)],
+    ['结果发给谁', memberName(t.sender)],
+    ['补充说明', t.context],
+    ['结果', outcomes[t.outcome]],
+    ['答复', t.result],
+    ['成果位置', (t.artifacts || []).join('\n')],
+    ['怎么验证的', t.verified],
+  ])
+    if (v) dl.append(el('dt', k), el('dd', v))
+  node.append(
+    dl,
+    button('相关消息', async () => {
+      const rows = await action('task-messages', { task: t.id })
+      const body = modal('相关消息')
+      for (const m of rows) body.append(messageRow(m))
+    }),
+  )
+  for (const [id, status, error] of [
+    [t.assignment, t.assignment_status, t.assignment_error],
+    [t.delivery, t.return_status, t.return_error],
+  ]) {
+    if (error) node.append(el('p', error, 'error'))
+    if (['failed', 'waiting'].includes(status))
+      node.append(
+        button('重试', async () => {
+          await action('retry', { message: id })
+          close()
+          await refresh()
+        }),
+      )
+  }
+}
+function submitForm(node, fields, title, fn) {
+  const form = el('form', '', 'stack'),
+    submit = el('button', title, 'primary')
+  submit.type = 'submit'
+  form.append(...fields, submit)
+  node.append(form)
+  form.onsubmit = (e) => {
+    e.preventDefault()
+    submit.disabled = true
+    run(async () => {
+      try {
+        await fn()
+      } finally {
+        submit.disabled = false
+      }
+    })
+  }
+  return form
+}
+function nativeSelect(node, create) {
+  const app = picker(
+      hosts,
+      (x) => names[x] || x,
+      (x) => x,
+    ),
+    session = el('select'),
+    search = el('input'),
+    alias = el('input'),
+    title = el('input'),
+    goal = el('textarea')
+  title.required = true
+  session.required = true
+  const formFields = create ? [field('房间名', title), field('目标', goal)] : []
+  search.type = 'search'
+  const searchField = field('找聊天', search)
+  formFields.push(
+    field('选择 App', app),
+    searchField,
+    field(create ? '由哪个聊天发起' : '邀请哪个聊天', session),
+  )
+  if (!create) formFields.push(field('它负责什么（可选）', alias))
+  let version = 0
+  let options = []
+  function filterSessions() {
+    const current = session.value
+    const needle = search.value.trim().toLowerCase()
+    const shown = options.filter((opt) => opt.textContent.toLowerCase().includes(needle))
+    session.replaceChildren(...shown)
+    if (shown.some((opt) => opt.value === current)) session.value = current
+    session.disabled = !shown.length
+  }
+  search.oninput = filterSessions
+  const load = async () => {
+    const v = ++version
+    search.value = ''
+    searchField.hidden = true
+    options = []
+    session.replaceChildren()
+    session.disabled = true
+    let rows
+    try {
+      rows = await api('sessions', { harness: app.value })
+    } catch (error) {
+      if (v === version) throw error
+      return
+    }
+    if (v !== version) return
+    const counts = new Map()
+    options = rows.map((r) => {
+      const label =
+        (names[app.value] || app.value) +
+        ' - ' +
+        (r.title && r.title !== r.session && r.title !== r.address ? r.title : '未命名聊天')
+      const n = (counts.get(label) || 0) + 1
+      counts.set(label, n)
+      const opt = el('option', label + (n > 1 ? '（' + n + '）' : ''))
+      opt.value = r.address
+      return opt
+    })
+    searchField.hidden = options.length < 2
+    filterSessions()
+  }
+  app.onchange = () => run(load)
+  submitForm(node, formFields, create ? '建房' : '邀请', async () => {
+    if (!session.value) throw Error('请先选择一个原生聊天。')
+    if (create) {
+      const added = await api('create', {
+        name: title.value.trim(),
+        goal: goal.value.trim(),
+        owner: session.value,
+      })
+      rooms = (await api('rooms')).rooms
+      await openRoom(added)
+    } else {
+      await action('invite', { target: session.value, name: alias.value })
+      close()
+      await refresh()
+    }
+  })
+  run(load)
+}
+function assign() {
+  const ms = snapshot.members.filter((m) => m.address !== user)
+  if (ms.length < 2) throw Error('先邀请另一位助手，再派任务。')
+  const body = modal('派任务'),
+    text = el('textarea'),
+    who = picker(
+      ms,
+      (m) => memberName(m.address),
+      (m) => m.address,
+    ),
+    sender = picker(
+      ms,
+      (m) => memberName(m.address),
+      (m) => m.address,
+    )
+  sender.value = room.owner
+  who.value = ms.find((m) => m.address !== sender.value).address
+  text.required = true
+  submitForm(
+    body,
+    [field('要做什么', text), field('谁来做', who), field('结果发给谁', sender)],
+    '派任务',
+    async () => {
+      if (who.value === sender.value) throw Error('请选择另一位助手接收结果。')
+      const member = ms.find((m) => m.address === who.value)
+      await action('dispatch', {
+        sender: sender.value,
+        target: who.value,
+        role: member.name || member.role || member.title,
+        text: text.value,
+      })
+      close()
+      await refresh()
+    },
+  )
+}
+function showSearch() {
+  const body = modal('搜索房间'),
+    input = el('input'),
+    authors = picker(
+      [{ address: '', title: '所有成员' }, ...snapshot.members],
+      (m) => (m.address ? memberName(m.address) : m.title),
+      (m) => m.address,
+    )
+  input.required = true
+  const results = el('div')
+  submitForm(body, [field('关键词', input), field('发言人', authors)], '搜索', async () => {
+    const rows = await action('search', { query: input.value, author: authors.value || null })
+    results.replaceChildren(
+      ...rows.map((m) => {
+        const b = button(
+          '',
+          async () => {
+            await thread(m.id)
+            $('dialog-body').prepend(
+              button('返回搜索结果', () => {
+                const node = modal('搜索房间')
+                node.append(form, results)
+              }),
+            )
+          },
+          'result',
+        )
+        b.append(el('span', memberName(m.sender), 'who'), el('span', m.snippet, 'text'))
+        return b
+      }),
+    )
+    if (!rows.length) results.append(el('p', '没有找到相关消息', 'hint'))
+  })
+  const form = body.firstChild
+  body.append(results)
+  input.focus()
+}
+function svg(tag, attrs = {}) {
+  const n = document.createElementNS('http://www.w3.org/2000/svg', tag)
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v)
+  return n
+}
+function activate(node, fn, label) {
+  node.setAttribute('tabindex', '0')
+  node.setAttribute('role', 'button')
+  node.setAttribute('aria-label', label)
+  node.onclick = () => run(fn)
+  node.onkeydown = (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      run(fn)
+    }
+  }
+}
+async function graph() {
+  const body = modal('对话关系'),
+    ver = dialogVersion
+  const data = await action('relations')
+  if (ver !== dialogVersion) return
+  const ms = snapshot.members.filter((m) => m.address !== user),
+    hs = [...new Set(ms.map((m) => host(m.address)))]
+  const graph = svg('svg', {
+    viewBox: '0 0 600 380',
+    class: 'graph',
+    'aria-label': '房间助手的对话关系',
+  })
+  const positions = Object.fromEntries(
+    hs.map((h, i) => {
+      const a = (2 * Math.PI * i) / hs.length - Math.PI / 2
+      return [h, hs.length === 1 ? [300, 180] : [300 + 205 * Math.cos(a), 190 + 125 * Math.sin(a)]]
+    }),
+  )
+  for (const [a, b] of data.pairs) {
+    if (!positions[a] || !positions[b]) continue
+    const [x, y] = positions[a],
+      [u, v] = positions[b]
+    const coords = { x1: x, y1: y, x2: u, y2: v }
+    const g = svg('g')
+    g.append(
+      svg('rect', { x: (x + u) / 2 - 22, y: (y + v) / 2 - 22, width: 44, height: 44, fill: 'transparent' }),
+      svg('line', { ...coords, class: 'link' }),
+      svg('line', { ...coords, class: 'hit' }),
+    )
+    activate(g, () => edge(a, b), names[a] + ' 和 ' + names[b] + ' 的对话')
+    graph.append(g)
+  }
+  for (const h of hs) {
+    const [x, y] = positions[h],
+      items = ms.filter((m) => host(m.address) === h)
+    const g = svg('g')
+    g.append(svg('circle', { cx: x, cy: y, r: 50 }))
+    for (const [dy, value, size] of [
+      [-3, names[h], 15],
+      [
+        15,
+        items.length === 1
+          ? memberName(items[0].address).split(' - ').slice(1).join(' - ')
+          : items.length + ' 个分工',
+        11,
+      ],
+    ]) {
+      const t = svg('text', { x, y: y + dy, 'font-size': size })
+      t.textContent = dy > 0 && value.length > 9 ? value.slice(0, 8) + '…' : value
+      g.append(t)
+    }
+    activate(
+      g,
+      () => {
+        const node = modal(names[h] + ' 的分工')
+        for (const m of items) node.append(button(memberName(m.address), () => rename(m)))
+      },
+      names[h] + ' 的分工',
+    )
+    graph.append(g)
+  }
+  body.append(graph)
+  if (!data.pairs.length) body.append(el('p', '两位助手直接聊过后，这里会出现连线。', 'hint'))
+}
+function rename(m) {
+  const box = modal('修改分工'),
+    i = el('input')
+  i.required = true
+  i.value = m.name || m.role || m.title || ''
+  submitForm(box, [field('它负责什么', i)], '保存', async () => {
+    await action('name', { target: m.address, name: i.value })
+    close()
+    await refresh()
+  })
+}
+async function edge(a, b) {
+  const node = modal(names[a] + ' 和 ' + names[b] + ' 的对话'),
+    ver = dialogVersion
+  const data = await action('relations', { pair: [a, b] })
+  if (ver !== dialogVersion) return
+  node.append(button('返回关系图', graph))
+  for (const m of data.messages) {
+    const record = el('article', undefined, 'edge-record')
+    record.append(
+      el('p', memberName(m.sender) + ' → ' + memberName(m.target), 'who'),
+      el('p', m.body, 'text'),
+      button('查看原消息', () => thread(m.id), 'quiet'),
+    )
+    node.append(record)
+  }
+}
+$('close').onclick = close
+$('dialog').addEventListener('close', () => {
+  dialogVersion++
+})
+$('menu').onclick = () => $('sidebar').classList.toggle('open')
+$('connect').onsubmit = (e) => {
+  e.preventDefault()
+  token = e.target.token.value.trim()
+  connect().catch((err) => {
+    $('login-error').textContent = err.message
+  })
+}
+for (const id of ['new-room', 'first-room']) $(id).onclick = () => nativeSelect(modal('新建房间'), true)
+$('invite').onclick = () => nativeSelect(modal('邀请助手'), false)
+$('assign').onclick = () => run(assign)
+$('search').onclick = showSearch
+$('graph').onclick = () => run(graph)
+$('chat-tab').onclick = () => setView('chat')
+$('board-tab').onclick = () => {
+  setView('board')
+  renderBoard()
+}
+$('mention').onclick = () => {
+  const body = modal('选助手')
+  const filter = el('input')
+  filter.type = 'search'
+  body.append(field('找助手或分工', filter))
+  const choices = el('div')
+  body.append(choices)
+  filter.oninput = () => {
+    for (const label of choices.children)
+      label.hidden = !label.textContent.toLowerCase().includes(filter.value.trim().toLowerCase())
+  }
+  for (const m of snapshot.members.filter((m) => m.address !== user)) {
+    const i = el('input')
+    i.type = 'checkbox'
+    i.checked = mentions.has(m.address)
+    i.onchange = () => toggle(m.address)
+    const l = el('label', undefined, 'choice')
+    l.append(i, memberName(m.address))
+    choices.append(l)
+  }
+  body.append(button('完成', close, 'primary'))
+}
+$('older').onclick = () =>
+  run(async () => {
+    const rev = epoch
+    const data = await action('snapshot', { before: items[0].sequence })
+    if (rev !== epoch) return
+    const h = $('feed').scrollHeight
+    items.unshift(...data.messages)
+    older = data.more
+    renderFeed()
+    $('feed').scrollTop += $('feed').scrollHeight - h
+  })
+$('composer').onsubmit = (e) => {
+  e.preventDefault()
+  if ($('send').disabled) return
+  const text = $('body').value
+  if (!text.trim()) return
+  const rev = epoch,
+    args = { targets: [...mentions], text, reply_to: quote?.id || null }
+  const key = JSON.stringify(args)
+  if (!pendingRequest || pendingRequest.key !== key) pendingRequest = { key, id: crypto.randomUUID() }
+  $('send').disabled = true
+  run(async () => {
+    try {
+      await action('send', { ...args, request: pendingRequest.id })
+      if (rev !== epoch) return
+      pendingRequest = null
+      quote = null
+      mentions.clear()
+      $('body').value = ''
+      composeState()
+      report()
+      await refresh()
+      $('feed').scrollTop = $('feed').scrollHeight
+    } finally {
+      $('send').disabled = false
+    }
+  })
+}
+$('body').onkeydown = (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault()
+    $('composer').requestSubmit()
+  }
+}
+function poll() {
+  if (room && !document.hidden && !$('app').hidden)
+    refresh().catch((e) => {
+      $('notice').dataset.offline = '1'
+      report(e.message)
+    })
+}
+setInterval(poll, 2000)
+document.addEventListener('visibilitychange', poll)
+if (token)
+  connect().catch((e) => {
+    $('login').hidden = false
+    $('login-error').textContent = e.message
+  })
+else $('login').hidden = false

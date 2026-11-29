@@ -47,13 +47,29 @@ class Handler(BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
         pass
 
+    def do_GET(self):
+        files = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+                 "/app.css": ("app.css", "text/css")}
+        asset = files.get(self.path.split("?", 1)[0])
+        if not asset:
+            self.send_error(404)
+            return
+        body = (Path(__file__).parent / "web" / asset[0]).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", asset[1] + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         given = self.headers.get("Authorization", "").encode("utf-8")
         if not compare_digest(given, self.authorization):
             self._json(401, {"error": "Bridge authentication failed."})
             return
         operation = OPERATIONS.get(self.path.removeprefix("/"))
-        if not operation:
+        web = self.path.startswith("/ui/")
+        if not operation and not web:
             self._json(404, {"error": "Unknown bridge operation."})
             return
         try:
@@ -63,8 +79,9 @@ class Handler(BaseHTTPRequestHandler):
             arguments = json.loads(self.rfile.read(length))
             if not isinstance(arguments, dict):
                 raise ValueError("Expected a JSON object.")
-            result = getattr(self.bridge, operation)(**arguments)
-        except (TypeError, ValueError) as exc:
+            result = (self.bridge.web.operate(self.path[4:], arguments) if web
+                      else getattr(self.bridge, operation)(**arguments))
+        except (KeyError, TypeError, ValueError) as exc:
             self._json(400, {"error": str(exc)})
         except (RuntimeError, OSError) as exc:
             self._json(502, {"error": str(exc)})
@@ -118,6 +135,8 @@ def serve(config_path, config):
         with ThreadingHTTPServer(("127.0.0.1", config["port"]), partial(Handler, bridge, config["token"])) as http:
             worker = threading.Thread(target=bridge.pump, name="harnessroom-outbox", daemon=True)
             worker.start()
+            replies = threading.Thread(target=bridge.web.collect, name="harnessroom-replies", daemon=True)
+            replies.start()
             print(f"HarnessRoom is listening at http://127.0.0.1:{config['port']}", flush=True)
             try:
                 http.serve_forever()
@@ -126,6 +145,7 @@ def serve(config_path, config):
             finally:
                 bridge.stop()
                 worker.join()
+                replies.join()
     finally:
         for adapter in adapters:
             if hasattr(adapter, "close"):

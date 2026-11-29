@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-from . import RetryLater
+from . import RetryLater, Unconfirmed
 
 
 class _Unauthorized(RuntimeError):
@@ -211,6 +211,55 @@ class AstrBotAdapter:
                         return
                     break
             raise RetryLater("AstrBot's native run acknowledgement was interrupted.")
+
+    def start_chat(self, project, session, text, request):
+        details = self.session_details(session)
+        if ((details.get("project") or {}).get("project_id") != self._need_project(project)["project_id"]
+                or (details.get("session") or {}).get("platform_id") != "webchat"):
+            raise ValueError("这条 AstrBot 聊天不在所选项目里。")
+        if details.get("active_runs") or details.get("is_running"):
+            raise RetryLater("AstrBot 正在回答上一条消息。")
+        try:
+            with self._authorized("POST", "/chat", {"session_id": session, "message": text}) as response:
+                confirmed = False
+                for line in response:
+                    if not line.startswith(b"data:"):
+                        continue
+                    event = json.loads(line[5:])
+                    if event.get("type") == "session_id":
+                        confirmed = event.get("session_id") == session
+                    elif confirmed and event.get("type") == "user_message_saved":
+                        saved = event["data"]
+                        if saved.get("llm_checkpoint_id") and saved.get("id"):
+                            return {"user": saved["id"], "checkpoint": saved["llm_checkpoint_id"]}
+                        break
+        except (RetryLater, ValueError) as exc:
+            raise Unconfirmed("AstrBot 的发送回执中断，请在原聊天核对。") from exc
+        raise Unconfirmed("AstrBot 未返回这次提问的编号，请在原聊天核对。")
+
+    def chat_reply(self, project, session, cursor, text):
+        if not isinstance(cursor, dict) or not {"user", "checkpoint"} <= cursor.keys():
+            raise ValueError("缺少这轮 AstrBot 提问的回执，请在原聊天核对。")
+        page = 1
+        while True:
+            details = self.session_details(session, page=page)
+            batch = details["history"]
+            for row in reversed(batch):
+                if row.get("llm_checkpoint_id") != cursor["checkpoint"] or row["id"] <= cursor["user"]:
+                    continue
+                content = row["content"]
+                if isinstance(content, str):
+                    content = json.loads(content)
+                if content.get("type") == "bot":
+                    body = "".join(part["text"] for part in content.get(
+                        "message", []) if part.get("type") == "plain")
+                    if body:
+                        return body
+            if not details.get("has_more") or any(r["id"] <= cursor["user"] for r in batch):
+                if not details.get("is_running") and not details.get("active_runs"):
+                    raise RuntimeError("AstrBot 还没有保存本轮的文字答复。")
+                return None
+            page += 1
 
     @staticmethod
     def prompt_help(message):

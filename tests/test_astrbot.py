@@ -1,4 +1,5 @@
 import contextlib
+import json
 import unittest
 from email.message import Message
 from unittest.mock import patch
@@ -45,6 +46,18 @@ class AstrBotDeliveryTests(unittest.TestCase):
             with self.assertRaises(RetryLater):
                 self.adapter.deliver(self.project, self.session, self.text)
         submit.assert_not_called()
+
+    def test_web_reply_uses_checkpoint_even_for_identical_prompts(self):
+        def row(row_id, checkpoint, who, text):
+            return {"id": row_id, "llm_checkpoint_id": checkpoint, "content": json.dumps({
+                "type": who, "message": [{"type": "plain", "text": text}],
+            })}
+
+        history = [row(1, "first", "user", "相同的问题"), row(2, "first", "bot", "第一轮回答"),
+                   row(3, "other", "user", "相同的问题"), row(4, "other", "bot", "私人回答")]
+        with patch.object(self.adapter, "session_details", return_value={**self.details, "history": history}):
+            answer = self.adapter.chat_reply(self.project, self.session, {"user": 1, "checkpoint": "first"}, "相同的问题")
+        self.assertEqual(answer, "第一轮回答")
 
     def test_delivery_accepts_first_sse_event_without_waiting_for_assistant(self):
         class NativeResponse:

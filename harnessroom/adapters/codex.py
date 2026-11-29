@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import RetryLater
+from . import RetryLater, Unconfirmed
 
 
 LOG = logging.getLogger(__name__)
@@ -48,6 +48,8 @@ class _AppServer:
         self.write_lock = threading.Lock()
         self.ended = threading.Event()
         self.next_id = 0
+        self.web_sessions = set()
+        self.declined_turns = set()
         self.reader = threading.Thread(target=self._receive, daemon=True)
         self.reader.start()
         try:
@@ -92,6 +94,9 @@ class _AppServer:
 
     def _decline_unattended_request(self, packet):
         method = packet["method"]
+        params = packet.get("params", {})
+        if params.get("threadId") in self.web_sessions and params.get("turnId"):
+            self.declined_turns.add(params["turnId"])
         LOG.warning("Codex requested %s in a bridge-run turn; inspect the request in Codex", method)
         responses = {
             "item/commandExecution/requestApproval": {"decision": "decline"},
@@ -289,6 +294,32 @@ class CodexAdapter:
             return contains_marker(history)
 
     def deliver(self, project, session, text):
+        self._start_turn(project, session, text, True)
+
+    def start_chat(self, project, session, text, request):
+        return self._start_turn(project, session, text, False)
+
+    def chat_reply(self, project, session, cursor, text):
+        with self._lock:
+            client = self._client()
+            thread = client.call("thread/read", {"threadId": session, "includeTurns": True})["thread"]
+            self._verify_target(thread, self._path(project), session)
+            turn = next((t for t in thread["turns"] if t["id"] == cursor), None)
+            if not turn or turn["status"] == "inProgress":
+                return None
+            client.web_sessions.discard(session)
+            needed_approval = cursor in client.declined_turns
+            client.declined_turns.discard(cursor)
+            if turn["status"] != "completed":
+                raise RuntimeError(f"Codex 回合未完成：{turn['status']}")
+            for item in reversed(turn["items"]):
+                if item["type"] == "agentMessage" and item.get("phase") != "commentary" and item.get("text"):
+                    if needed_approval:
+                        return {"answer": item["text"], "notice": "本轮有操作需要确认，请打开 Codex 原聊天继续处理。"}
+                    return item["text"]
+            raise RuntimeError("Codex 已结束本轮，请在原聊天查看审批或错误。")
+
+    def _start_turn(self, project, session, text, collaboration):
         path = self._path(project)
         params = {"threadId": session}
         with self._lock:
@@ -299,7 +330,7 @@ class CodexAdapter:
                 if not fresh:
                     thread = client.call("thread/read", {**params, "includeTurns": False})["thread"]
                 self._verify_target(thread, path, session)
-                if self._already_received(client, session, text):
+                if collaboration and self._already_received(client, session, text):
                     self._new_sessions.pop(session, None)
                     return
                 if thread.get("status", {}).get("type") == "active":
@@ -309,8 +340,16 @@ class CodexAdapter:
                     self._verify_target(thread, path, session)
                     if thread.get("status", {}).get("type") == "active":
                         raise RetryLater("Codex is still running this session")
-                client.call("turn/start", {**params, "input": [{"type": "text", "text": text}]})
+                try:
+                    if not collaboration:
+                        client.web_sessions.add(session)
+                    started = client.call("turn/start", {**params, "input": [{"type": "text", "text": text}]})
+                except RetryLater as exc:
+                    if collaboration:
+                        raise
+                    raise Unconfirmed("Codex 未返回回合编号，请在原聊天核对。") from exc
                 self._new_sessions.pop(session, None)
+                return started["turn"]["id"]
             except _RPCError as error:
                 if any(phrase in str(error).lower() for phrase in (
                     "already has an active writer", "already has an active turn", "turn is already in progress",

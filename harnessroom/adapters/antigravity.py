@@ -108,6 +108,12 @@ class AntigravityAdapter:
         if self._call(binding, "deliver", session=session, text=text).get("accepted") is not True:
             raise RuntimeError("Antigravity did not acknowledge the message")
 
+    def start_chat(self, project, session, text, request):
+        return self._call(self._project(project), "chat", session=session, text=text, request=request)["cursor"]
+
+    def chat_reply(self, project, session, cursor, text):
+        return self._call(self._project(project), "chat-reply", session=session, text=text, request=cursor)["answer"]
+
     @staticmethod
     def prompt_help(message):
         common = {"room": message["room"], "task": message["task"]}

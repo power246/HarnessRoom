@@ -4,6 +4,6 @@
   "description": "Collaborate in HarnessRoom from the current DSH session.",
   "type": "module",
   "main": "./index.js",
-  "files": ["index.js", "cordis.patch.yml"],
+  "files": ["index.js", "web-chat.js", "cordis.patch.yml"],
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
 }

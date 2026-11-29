@@ -8,8 +8,9 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .adapters import RetryLater
+from .adapters import RetryLater, Unconfirmed
 from .native_tool import invoke as invoke_native
+from .webroom import WebRoom, USER
 
 
 SCHEMA = """
@@ -66,6 +67,7 @@ class Bridge:
         self.stopping = threading.Event()
         with self.connection() as db:
             db.executescript(SCHEMA)
+        self.web = WebRoom(self)
 
     @contextmanager
     def connection(self, write=False):
@@ -200,7 +202,8 @@ class Bridge:
         inserted = db.execute("INSERT OR IGNORE INTO members VALUES (?, ?, ?, ?)",
                               (room, target, project, title)).rowcount
         if inserted:
-            self._message(db, room, None, sender, [], "join", f"{sender} 邀请 {title} ({target}) 加入房间")
+            self._message(db, room, None, sender, [], "join", f"{sender} 邀请 {title} ({target}) 加入房间",
+                          reference_target=target)
         return bool(inserted)
 
     def invite(self, room, sender, target, project):
@@ -317,7 +320,7 @@ class Bridge:
             self.wake.set()
         return result
 
-    def dispatch(self, room, sender, target, project, role, requirements, context="", required_harness=None):
+    def dispatch(self, room, sender, target, project, role, requirements, context="", required_harness=None, *, via_web=False):
         if not requirements.strip():
             raise ValueError("Describe what the assignee needs to deliver.")
         harness, _ = address_parts(target)
@@ -335,6 +338,8 @@ class Bridge:
                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')""",
                 (task, room, sender, target, role, requirements, context),
             )
+            if via_web:
+                db.execute("INSERT INTO web_tasks VALUES (?)", (task,))
             message = self._message(db, room, task, sender, [target], "dispatch", requirements)
         self.wake.set()
         return {"task": task, "session": target, "message": message["id"], "status": message["status"]}
@@ -390,11 +395,12 @@ class Bridge:
         self.wake.set()
         return {"message": message["id"], "target": message["target"], "status": message["status"]}
 
-    def retry(self, message):
+    def retry(self, message, target=None):
         with self.connection(write=True) as db:
             row = self._one(db, "SELECT * FROM messages WHERE id=?", (message,), "Message not found.")
             db.execute("""UPDATE deliveries SET status='pending', error=NULL, retry_at=0
-                          WHERE message=? AND status IN ('waiting','failed')""", (message,))
+                          WHERE message=? AND status IN ('waiting','failed') AND (? IS NULL OR target=?)""",
+                       (message, target, target))
             result = self._view(db, row)
         self.wake.set()
         return {"message": message, "status": result["status"], "deliveries": result["deliveries"]}
@@ -468,10 +474,11 @@ class Bridge:
         return "\n".join(lines)
 
     def pump_one(self):
-        with self.connection() as db:
+        with self.connection(write=True) as db:
             message = db.execute(
-                """SELECT m.*, candidate.target, candidate.decisions FROM deliveries candidate
+                """SELECT m.*, candidate.target, candidate.decisions, w.message AS web_input FROM deliveries candidate
                    JOIN messages m ON candidate.message=m.id
+                   LEFT JOIN web_turns w ON w.message=m.id AND w.target=candidate.target
                    WHERE candidate.status IN ('pending', 'waiting') AND candidate.retry_at <= ?
                    AND NOT EXISTS (
                        SELECT 1 FROM deliveries earlier
@@ -486,15 +493,27 @@ class Bridge:
             member = self._member(db, message["room"], message["target"])
             task = self._task(db, message["room"], message["task"]) if message["task"] else None
             goal = db.execute("SELECT goal FROM rooms WHERE id=?", (message["room"],)).fetchone()["goal"]
+            if message["web_input"]:
+                db.execute("UPDATE deliveries SET status='submitting' WHERE message=? AND target=?",
+                           (message["id"], message["target"]))
         harness, session = address_parts(member["address"])
+        cursor = None
         status, error, retry_at = "sent", None, 0
         try:
-            self._native(harness, "deliver", member["project"], session, self._envelope(message, task, goal))
+            if message["web_input"]:
+                cursor = self._native(harness, "start_chat", member["project"], session, message["body"], message["id"])
+            elif member["address"] != USER:
+                self._native(harness, "deliver", member["project"], session, self._envelope(message, task, goal))
         except RetryLater as exc:
             status, error, retry_at = "waiting", str(exc), time.time() + 3
-        except (RuntimeError, ValueError, OSError) as exc:
+        except Unconfirmed as exc:
+            status, error = "uncertain", str(exc)
+        except (RuntimeError, ValueError, OSError, AttributeError) as exc:
             status, error = "failed", str(exc)
         with self.connection(write=True) as db:
+            if cursor is not None:
+                db.execute("UPDATE web_turns SET cursor=? WHERE message=? AND target=?",
+                           (json.dumps(cursor), message["id"], message["target"]))
             db.execute("UPDATE deliveries SET status=?, error=?, retry_at=? WHERE message=? AND target=?",
                        (status, error, retry_at, message["id"], message["target"]))
             if status == "sent":

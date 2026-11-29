@@ -1,10 +1,12 @@
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
+import { enableWebChat } from './web-chat.js'
 
 export const name = 'dsh-harnessroom'
 export const inject = ['tools', 'workingDirectory']
 
 export function apply(ctx, options = {}) {
+  ctx.inject(['sessionController','workspaceRegistry','sessions','sessionPersistence'], enableWebChat)
   ctx.tools.register({
     name: 'harnessroom',
     description: 'Use HarnessRoom as this DSH session. List joined rooms with rooms and {}. '

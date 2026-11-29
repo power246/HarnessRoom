@@ -35,6 +35,7 @@ class Sidecar:
                 "CREATE TABLE IF NOT EXISTS deliveries (session TEXT, marker TEXT, accepted INTEGER, "
                 "PRIMARY KEY (session, marker))"
             )
+            db.execute("CREATE TABLE IF NOT EXISTS web_offsets (session TEXT, request TEXT, offset INTEGER, PRIMARY KEY(session,request))")
 
     def _cli(self, *arguments):
         try:
@@ -104,10 +105,10 @@ class Sidecar:
             time.sleep(0.05)
         raise AgentError("AgentAPI accepted creation but did not publish its native conversation ID.")
 
-    def deliver(self, session, text):
+    def deliver(self, session, text, request=None):
         session = str(UUID(session))
-        marker = text.partition("\n")[0]
-        if not re.fullmatch(r"\[HarnessRoom message [a-f0-9]+\]", marker):
+        marker = str(UUID(request)) if request else text.partition("\n")[0]
+        if not request and not re.fullmatch(r"\[HarnessRoom message [a-f0-9]+\]", marker):
             raise ValueError("The first line must be a HarnessRoom message marker.")
         rows = self._query(
             "SELECT not_fully_idle FROM conversation_summaries "
@@ -122,7 +123,7 @@ class Sidecar:
             ).fetchone()
             if saved and saved[0]:
                 return {"accepted": True}
-            if any(event.get("recipientId") == session
+            if not request and any(event.get("recipientId") == session
                    and isinstance(event.get("content"), str)
                    and event["content"].partition("\n")[0] == marker
                    for event in self._recent_events("sendMessage")):
@@ -132,6 +133,10 @@ class Sidecar:
             if rows[0]["not_fully_idle"]:
                 raise AgentError("Antigravity native conversation is busy.", 409)
             with db:
+                if request:
+                    transcript = self._transcript(session)
+                    offset = transcript.stat().st_size if transcript.exists() else 0
+                    db.execute("INSERT OR REPLACE INTO web_offsets VALUES (?,?,?)", (session, request, offset))
                 db.execute("INSERT INTO deliveries VALUES (?,?,0)", (session, marker))
             try:
                 self._cli("send-message", "--", session, text)
@@ -143,6 +148,47 @@ class Sidecar:
             with db:
                 db.execute("UPDATE deliveries SET accepted=1 WHERE session=? AND marker=?", (session, marker))
         return {"accepted": True}
+
+    def _transcript(self, session):
+        return self.summaries.parent / "brain" / str(UUID(session)) / ".system_generated/logs/transcript_full.jsonl"
+
+    def start_chat(self, session, text, request):
+        self.deliver(session, text, request)
+        return {"cursor": request}
+
+    def chat_reply(self, session, text, request):
+        with closing(sqlite3.connect(self.receipts)) as db:
+            offset = db.execute("SELECT offset FROM web_offsets WHERE session=? AND request=?",
+                                (session, request)).fetchone()
+        if not offset:
+            raise ValueError("找不到这次 Antigravity 提问。")
+        state = self._query("SELECT not_fully_idle FROM conversation_summaries WHERE conversation_id=? AND project_id=?",
+                            (session, self.project_id))
+        if not state:
+            raise ValueError("会话不在这个 Antigravity 项目。")
+        path = self._transcript(session)
+        if not path.exists():
+            return {"answer": None}
+        matched = False
+        answer = None
+        with path.open("rb") as file:
+            file.seek(offset[0])
+            for line in file:
+                if not line.endswith(b"\n"):
+                    break
+                step = json.loads(line)
+                body = step.get("content", "")
+                incoming = step.get("source") == "SYSTEM" and "\n[Message] timestamp=" in body
+                if incoming or step.get("source") == "USER":
+                    if matched:
+                        if answer:
+                            return {"answer": answer}
+                        raise ValueError("有其他消息进入这条聊天，请在 Antigravity 核对。")
+                    matched = incoming and body.partition(
+                        " content=")[2].removesuffix("\n</SYSTEM_MESSAGE>") == text
+                elif matched and step.get("source") == "MODEL" and step.get("type") == "PLANNER_RESPONSE":
+                    answer = body if body and not step.get("tool_calls") else None
+        return {"answer": answer if not state[0]["not_fully_idle"] else None}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -176,6 +222,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(data["session"], str) or not isinstance(data["text"], str):
                     raise ValueError("Session and text must be strings.")
                 result = sidecar.deliver(data["session"], data["text"])
+            elif self.path in ("/chat", "/chat-reply"):
+                action = sidecar.start_chat if self.path == "/chat" else sidecar.chat_reply
+                result = action(data["session"], data["text"], data["request"])
             else:
                 self._json(404, {"error": "Unknown native operation"})
                 return
