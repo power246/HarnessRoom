@@ -271,12 +271,12 @@ class DshAdapter:
         marker = text.split("\n", 1)[0]
         if not _MESSAGE_MARKER.fullmatch(marker):
             raise RuntimeError("DSH delivery requires a HarnessRoom message marker on the first line.")
-        if len(text.encode("utf-16-le")) > 8000:
-            raise RuntimeError("DSH ingress accepts up to 4,000 UTF-16 units per message, including the HarnessRoom header.")
         if (self.home / "harnessroom-web.json").is_file():
             request = marker.removeprefix("[HarnessRoom message ").removesuffix("]")
             self._web_chat("/prompt", project, session, request, text)
             return request
+        if len(text.encode("utf-16-le")) > 8000:
+            raise RuntimeError("DSH ingress accepts up to 4,000 UTF-16 units per message, including the HarnessRoom header.")
         first_lines = self._first_message_lines(session)
         if self._blank_attempts.get(session) in first_lines:
             self._blank_attempts.pop(session, None)

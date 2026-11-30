@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import time
 from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -176,10 +177,43 @@ class AntigravityAdapter:
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("Antigravity did not return a native conversation ID") from exc
 
+    def check_new_worker(self, project, session):
+        """A new-conversation receipt precedes both indexing and the initialization turn."""
+        project_id = self._project(project)["project_id"]
+        transcript = self.agent_home / "brain" / str(UUID(session)) / ".system_generated/logs/transcript_full.jsonl"
+        index = (self.agent_home / "conversation_summaries.db").as_uri() + "?mode=ro"
+        try:
+            with closing(sqlite3.connect(index, uri=True)) as db:
+                for _ in range(20):
+                    row = db.execute("""SELECT not_fully_idle,step_count FROM conversation_summaries WHERE
+                        conversation_id=? AND project_id=? AND parent_conversation_id='' AND NOT killed""",
+                        (session, project_id)).fetchone()
+                    if row and row[0]:
+                        raise RetryLater("Antigravity 正在初始化新聊天。")
+                    if row and row[1] >= 2 and transcript.is_file():
+                        break
+                    time.sleep(.25)
+                else:
+                    raise RuntimeError("Antigravity 尚未列出可接单的新聊天，工作还未派出。")
+        except sqlite3.Error as exc:
+            raise RuntimeError("Antigravity 的原生聊天清单暂不可读。") from exc
+        with transcript.open("rb") as log:
+            for line in log:
+                if line.endswith(b"\n"):
+                    step = json.loads(line)
+                    if step.get("source") == "MODEL" and step.get("type") == "PLANNER_RESPONSE" and step.get("content"):
+                        return
+        raise RuntimeError("Antigravity 初始化已结束但没有生成回复，请检查原 App 的额度和错误。")
+
     def deliver(self, project, session, text):
         binding = self._project(project)
         if self._call(binding, "deliver", session=session, text=text).get("accepted") is not True:
             raise RuntimeError("Antigravity did not acknowledge the message")
+
+    @staticmethod
+    def refused_before_send(error):
+        # The sidecar checks project membership before calling native send-message.
+        return error == "Antigravity sidecar: The native session was not found in this Antigravity project."
 
     def start_chat(self, project, session, text, request):
         return self._call(self._project(project), "chat", session=session, text=text, request=request)["cursor"]

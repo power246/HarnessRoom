@@ -15,6 +15,7 @@ from .adapters import RetryLater, Unconfirmed
 from .native_tool import invoke as invoke_native
 from .webroom import WebRoom, USER
 from .workspaces import Workspaces, path_key
+from .planning import Planner
 
 
 SCHEMA = """
@@ -76,7 +77,7 @@ def new_id():
 
 
 class Bridge:
-    def __init__(self, database, adapters, cli_command=(), allowed_project=None):
+    def __init__(self, database, adapters, cli_command=(), allowed_project=None, preferences=()):
         self.database = database
         self.adapters = {adapter.name: adapter for adapter in adapters}
         self.cli_command = tuple(cli_command)
@@ -89,6 +90,7 @@ class Bridge:
             db.execute("UPDATE stop_requests SET status='unknown' WHERE status='stopping'")
         self.workspaces = Workspaces(self)
         self.web = WebRoom(self)
+        self.planner = Planner(self, preferences)
 
     @contextmanager
     def connection(self, write=False):
@@ -166,6 +168,10 @@ class Bridge:
         harness, session = address_parts(sender)
         if not isinstance(arguments, dict):
             raise ValueError("请提供操作参数。")
+        if "turn_key" in arguments:
+            arguments = dict(arguments)
+            sender = self.planner.resolve_turn(sender, operation, arguments, arguments.pop("turn_key"))
+            harness, session = address_parts(sender)
         recorded = None
         if arguments.get("room"):
             with self.connection() as db:
@@ -182,6 +188,8 @@ class Bridge:
             self.web.scope(arguments["room"], space["id"])
 
         def request(name, args):
+            if name in {"arrange", "plan", "submit-plan", "finish-plan", "revise-step"}:
+                return self.planner.operate(name, args)
             if name == "stop":
                 return self.stop_work(**args)
             if name == "projects":
@@ -450,20 +458,21 @@ class Bridge:
         title = self._check_session(project, target)
         task = new_id()
         with self.connection(write=True) as db:
-            self._join(db, room, sender, target, project, title)
-            db.execute(
-                """INSERT INTO tasks (id, room, sender, target, role, requirements, context, status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')""",
-                (task, room, sender, target, role, requirements, context),
-            )
+            message = self._dispatch(db, room, task, sender, target, project, title, role, requirements, context)
             if via_web:
                 db.execute("INSERT INTO web_tasks VALUES (?)", (task,))
-            message = self._message(db, room, task, sender, [target], "dispatch", requirements)
         self.wake.set()
         result = {"task": task, "session": target, "message": message["id"], "status": message["status"]}
         if not via_web and "stop_reference" in message:
             result["stop_reference"] = message["stop_reference"]
         return result
+
+    def _dispatch(self, db, room, task, sender, target, project, title, role, requirements, context):
+        self._join(db, room, sender, target, project, title)
+        db.execute("""INSERT INTO tasks (id,room,sender,target,role,requirements,context,status)
+                      VALUES (?,?,?,?,?,?,?,'pending')""",
+                   (task, room, sender, target, role, requirements, context))
+        return self._message(db, room, task, sender, [target], "dispatch", requirements)
 
     def send(self, room, task, sender, target, text, kind="message", reply_to=None):
         if not task or (kind == "reply") != bool(reply_to):
@@ -497,6 +506,8 @@ class Bridge:
             item = self._task(db, room, task)
             if item["target"] != sender:
                 raise ValueError("Only the worker on this task can deliver its result.")
+            if item["status"] == "not_sent":
+                raise ValueError("这次派单已被原 App 拒收并改派。")
             if item["delivery"]:
                 new_result = (outcome, text, artifact_json, verified)
                 saved = (item["outcome"], item["result"], item["artifacts"], item["verified"])
@@ -514,11 +525,14 @@ class Bridge:
                 (outcome, text, artifact_json, verified, message["id"], task),
             )
         self.wake.set()
+        self.planner.changed.set()
         return {"message": message["id"], "target": message["target"], "status": message["status"]}
 
     def retry(self, message, target=None):
         with self.connection(write=True) as db:
             row = self._one(db, "SELECT * FROM messages WHERE id=?", (message,), "Message not found.")
+            if row["task"] and row["kind"] == "dispatch" and self._task(db, row["room"], row["task"])["status"] == "not_sent":
+                raise ValueError("这项工作已经改派，请查看当前负责人。")
             db.execute("""UPDATE deliveries SET status='pending', error=NULL, retry_at=0
                           WHERE message=? AND status IN ('waiting','failed') AND (? IS NULL OR target=?)""",
                        (message, target, target))
@@ -533,6 +547,9 @@ class Bridge:
         return shlex.join(["python", *values[1:]] if os.name == "nt" else values)
 
     def _envelope(self, message, task, goal):
+        planned = self.planner.envelope(message, task)
+        if planned is not None:
+            return planned
         lines = [
             f"[HarnessRoom message {message['id']}]",
             f"Type: {message['kind']}",
@@ -661,3 +678,4 @@ class Bridge:
     def stop(self):
         self.stopping.set()
         self.wake.set()
+        self.planner.changed.set()

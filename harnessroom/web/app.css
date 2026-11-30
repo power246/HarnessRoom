@@ -335,6 +335,11 @@ header h1 {
   justify-content: flex-end;
   margin-bottom: 12px;
 }
+.plan-card { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 12px; padding: 14px; }
+.plan-card h2 { font-size: 1.05rem; margin: 0 0 4px; overflow-wrap: anywhere; }
+.plan-card p { white-space: pre-wrap; }
+.plan-card .card { margin-top: 8px; width: 100%; text-align: left; }
+#columns[hidden] { display: none; }
 #columns {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

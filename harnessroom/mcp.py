@@ -15,6 +15,8 @@ TOOL = {
     "name": "harnessroom",
     "description": (
         "Collaborate through HarnessRoom as the current native session. "
+        "Arrange a goal with arrange {room,goal}; read plan; submit-plan {room,plan,nodes}; "
+        "finish-plan {room,plan,text}. Use the fields in your plan request. "
         "Use stop with room, target and the message or task you initiated to interrupt that work. "
         "If your send result includes stop_reference, keep it private and pass it as message for stop. "
         "Use rooms, invite, post (mentions or reply_to), history and search for room chat. Use room to find participants; send a question or reply; deliver finished work to its initiator."
@@ -30,6 +32,8 @@ TOOL = {
                 "additionalProperties": False,
                 "properties": {
                     name: {"type": "array", "items": {"type": "string"}} if name in {"artifacts", "mentions"}
+                    else {"type":"array","items":{"type":"object","additionalProperties":True}} if name == "nodes"
+                    else {"type":"object","additionalProperties":True} if name == "changes"
                     else {"type": "integer"} if name in {"after", "limit"}
                     else {"type": "string"}
                     for name in sorted(set().union(*OPERATIONS.values()))

@@ -132,12 +132,14 @@ def serve(config_path, config):
             cls = getattr(importlib.import_module(f".adapters.{module}", __package__), class_name)
             adapters.append(cls(**options))
         database = config_path.with_suffix(".rooms.sqlite3")
-        bridge = Bridge(database, adapters, cli_command, config.get("allow_project"))
+        bridge = Bridge(database, adapters, cli_command, config.get("allow_project"), config.get("assignment_preferences", []))
         with ThreadingHTTPServer(("127.0.0.1", config["port"]), partial(Handler, bridge, config["token"])) as http:
             worker = threading.Thread(target=bridge.pump, name="harnessroom-outbox", daemon=True)
             worker.start()
             replies = threading.Thread(target=bridge.web.collect, name="harnessroom-replies", daemon=True)
             replies.start()
+            scheduler = threading.Thread(target=bridge.planner.run, name="harnessroom-planner", daemon=True)
+            scheduler.start()
             print(f"HarnessRoom is listening at http://127.0.0.1:{config['port']}", flush=True)
             try:
                 http.serve_forever()
@@ -147,6 +149,7 @@ def serve(config_path, config):
                 bridge.stop()
                 worker.join()
                 replies.join()
+                scheduler.join()
     finally:
         for adapter in adapters:
             if hasattr(adapter, "close"):

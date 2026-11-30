@@ -53,6 +53,22 @@ class AntigravityTests(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
 
+    def test_automatic_assignment_waits_for_a_working_new_chat(self):
+        with closing(sqlite3.connect(self.summaries)) as db, db:
+            db.execute("ALTER TABLE conversation_summaries ADD COLUMN step_count INTEGER DEFAULT 2")
+            db.execute("UPDATE conversation_summaries SET not_fully_idle=1")
+        with self.assertRaises(RetryLater):
+            self.adapter.check_new_worker(self.project, self.session)
+        transcript = self.server.sidecar._transcript(self.session)
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text('{"type":"USER_INPUT"}\n', encoding="utf8")
+        with closing(sqlite3.connect(self.summaries)) as db, db:
+            db.execute("UPDATE conversation_summaries SET not_fully_idle=0")
+        with self.assertRaisesRegex(RuntimeError, "没有生成回复"):
+            self.adapter.check_new_worker(self.project, self.session)
+        transcript.write_text('{"source":"MODEL","type":"PLANNER_RESPONSE","content":"READY"}\n', encoding="utf8")
+        self.adapter.check_new_worker(self.project, self.session)
+
     def test_deliver_keeps_literal_body_and_receipt_across_sidecar_restart(self):
         self.assertEqual(self.adapter.sessions(self.project)[0]["session"], self.session)
         message = '[HarnessRoom message 03e4c]\n请保留：(x & y) "quote"; %PATH% 😀'

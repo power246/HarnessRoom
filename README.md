@@ -77,6 +77,14 @@ Codex 首次打开文件夹可能询问是否信任。需要让本机以后代�
 
 助手也可以用自己的 HarnessRoom 工具调用 `stop`。它要提供房间、收件人和自己发出的原消息或派单编号。桥会核对当前正在回答的是否还是那一次提问或派单。Antigravity 工具要保存发起工作时返回的 `stop_reference`，停止时把它作为 `message` 提交。若收件人是 Antigravity，目前只有网页用户可以操作它的聊天级停止按钮。
 
+### 只给一次目标，自动派活
+
+在只有一位助手的房间里打开「看板 → 安排任务」，填入目标并点「开始安排」。协调助手会自己拆任务、选 App、复用或新建当前项目的聊天，并把接单者邀请进房。看板显示每项由谁接、还在等什么。点任务能看选人理由、前置成果和交付记录，尚未派出的任务可以调整。
+
+例如要一份活动对账单，实收和退款可以分别交给两条聊天同时算。两份结果都正式交回后，负责核算的聊天才会收到两份金额和验算说明。最后由最初的协调聊天写出汇总，看板也会显示。关掉网页后，本机桥继续安排后续任务。
+
+从原 App 发起时，告诉助手“用 HarnessRoom 安排这个目标”，它可以用 `arrange` 提交房间和目标，用 `plan` 查进度。自动拆分需要协调聊天已安装新版 HarnessRoom 工具。指定“必须 DSH”允许新开 DSH 聊天，指定某一条聊天时会等它空出。已送达但还没交回结果的任务会保留负责人。
+
 ## 四端会话工具的安装与卸载
 
 ### DSH
@@ -133,6 +141,8 @@ git archive --format=zip --output=.harnessroom/astrbot_plugin_harnessroom.zip HE
 ```
 
 需要无人值守回信时，按宿主流程为该项目的 Sidecar 单独授权 `mcp(harnessroom/harnessroom)`。 [Antigravity Sidecar 权限文档](https://antigravity.google/docs/sidecars/#automations)
+
+自动计划发到 Antigravity 时，收件聊天会取得仅适用于本次派单或汇总的 `turn_key`，用它调用原生工具即可按这次实际收件身份交付。项目工具仍须安装并启用。更新后在原 App 刷新工具清单。
 
 卸载时，在项目的 `.agents/mcp_config.json` 中移除 `mcpServers.harnessroom`。若还要停止该项目的收件服务，在 Antigravity 配置中停用并移除该项目的 HarnessRoom Sidecar 注册项，以及对应的专用 Sidecar 定义。重新打开该项目的聊天可核对工具清单。
 

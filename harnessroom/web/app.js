@@ -276,6 +276,7 @@ async function openRoom(next) {
   composeState()
   $('messages').replaceChildren()
   $('columns').replaceChildren()
+  $('plans').replaceChildren()
   if (room) await refresh(true)
 }
 async function refresh(initial = false) {
@@ -293,6 +294,7 @@ async function refresh(initial = false) {
         stateChanged = JSON.stringify(states) !== JSON.stringify(data.states)
       const namesChanged = JSON.stringify(snapshot.members) !== JSON.stringify(data.members)
       const tasksChanged = JSON.stringify(snapshot.tasks) !== JSON.stringify(data.tasks)
+        || JSON.stringify(snapshot.plans) !== JSON.stringify(data.plans)
       const atEnd = $('feed').scrollHeight - $('feed').scrollTop - $('feed').clientHeight < 70
       if (!('after' in query)) {
         older = data.more
@@ -336,7 +338,8 @@ function messageRow(m, actions = true) {
   const box = el('article', undefined, 'msg' + (m.sender === user ? ' mine' : ''))
   box.dataset.message = m.id
   const to = (m.deliveries || []).map((d) => memberName(d.target))
-  const types = { dispatch: '派任务', delivery: '交付结果', update: '进度' }
+  const types = { dispatch: '派任务', delivery: '交付结果', update: '进度',
+    plan_request: '安排任务', plan_results: '成果已齐', plan_summary: '最终汇总' }
   box.append(
     el(
       'div',
@@ -427,10 +430,12 @@ function taskState(t) {
 }
 function renderBoard() {
   const tasks = snapshot.tasks || []
+  const planned = new Set((snapshot.plans || []).flatMap(p => p.steps.map(s => s.task)))
+  $('plans').replaceChildren(...(snapshot.plans || []).map(planCard))
   $('columns').replaceChildren(
     ...['等待送达', '已送达', '已有结果'].map((name, i) => {
       const col = el('section', undefined, 'col'),
-        group = tasks.filter((t) => taskState(t) === i)
+        group = tasks.filter((t) => !planned.has(t.id) && taskState(t) === i)
       const h = el('h2', name)
       h.append(el('small', group.length))
       col.append(h)
@@ -446,6 +451,69 @@ function renderBoard() {
       return col
     }),
   )
+  $('columns').hidden = !!snapshot.plans?.length && tasks.every(t => planned.has(t.id))
+}
+
+function planCard(p) {
+  const card = el('section', undefined, 'plan-card')
+  card.append(el('h2', p.goal), el('span', p.error || p.state, 'meta'))
+  if (p.summary) card.append(el('p', p.summary))
+  for (const s of p.steps) {
+    const waiting = s.waiting.map(k => p.steps.find(n => n.key === k).role)
+    const status = s.error || s.send_error || outcomes[s.outcome] || (s.task ? (s.sent === 'sent' ? '已送达' : '等待送达')
+      : waiting.length ? '等' + waiting.join('、') : s.source || (s.target ? '等指定助手' : '正在安排'))
+    const row = button('', () => showPlanStep(p, s), 'card')
+    row.append(el('b', s.role), el('span', s.worker ? memberName(s.worker) : s.hosts.map(h => names[h] || h).join(' / '), 'meta'),
+      el('span', status, 'meta'))
+    card.append(row)
+  }
+  return card
+}
+
+function showPlanStep(p, s) {
+  const body = modal(s.role)
+  body.append(el('p', s.requirements), el('p', [s.reason, s.source].filter(Boolean).join(' · '), 'meta'))
+  for (const k of s.depends) {
+    const parent = p.steps.find(x => x.key === k)
+    body.append(button('前置 · ' + parent.role, () => showPlanStep(p, parent)))
+  }
+  const assigned = snapshot.tasks.find(t => t.id === s.task)
+  if (assigned) body.append(button('查看交付与消息', () => taskDetail(assigned)))
+  if (s.error || s.send_error) body.append(el('p', s.error || s.send_error, 'error'))
+  if (!s.task || ['blocked','failed','cancelled'].includes(s.outcome)) {
+    const candidates = (snapshot.members || []).filter(m => m.address !== p.owner && m.address !== user &&
+      (!s.required_harness || host(m.address) === s.required_harness))
+    const who = picker([{address:''}, ...candidates], m => m.address ? memberName(m.address) : '自动选人', m => m.address)
+    who.value = s.target || ''
+    const deps = el('fieldset'), boxes = []
+    deps.append(el('legend', '等哪些任务'))
+    for (const n of p.steps.filter(n => n.key !== s.key)) {
+      const box = el('input')
+      box.type = 'checkbox'
+      box.checked = s.depends.includes(n.key)
+      boxes.push([n.key, box])
+      deps.append(field(n.role, box))
+    }
+    submitForm(body, [field('负责人', who), deps], s.error || s.outcome ? '重新安排' : '保存调整', async () => {
+      await action('revise-step', {plan:p.id, key:s.key, changes:{target:who.value, depends:boxes.filter(([,b]) => b.checked).map(([k]) => k)}})
+      close()
+      await refresh()
+    })
+  }
+}
+
+function arrange() {
+  const body = modal('安排任务'), goal = el('textarea')
+  const who = picker(snapshot.members.filter(m => m.address !== user), m => memberName(m.address), m => m.address)
+  who.value = room.owner
+  goal.required = true
+  const request = crypto.randomUUID()
+  submitForm(body, [field('总目标', goal), field('协调助手', who)], '开始安排', async () => {
+    await action('arrange', {goal:goal.value, sender:who.value, request})
+    close()
+    await refresh()
+  })
+  goal.focus()
 }
 function taskDetail(t) {
   const node = modal('任务详情'),
@@ -821,6 +889,7 @@ for (const id of ['new-room', 'first-room']) $(id).onclick = () =>
   workspace ? nativeSelect(modal('新建房间'), true) : addProject()
 $('invite').onclick = () => nativeSelect(modal('邀请助手'), false)
 $('assign').onclick = () => run(assign)
+$('arrange').onclick = () => run(arrange)
 $('search').onclick = showSearch
 $('graph').onclick = () => run(graph)
 $('chat-tab').onclick = () => setView('chat')

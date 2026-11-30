@@ -1,6 +1,11 @@
 """Operations available to host tools with a native session identity."""
 
 OPERATIONS = {
+    "arrange": {"room","goal","request"},
+    "plan": {"room","plan"},
+    "submit-plan": {"room","plan","nodes","turn_key"},
+    "finish-plan": {"room","plan","text","turn_key"},
+    "revise-step": {"room","plan","key","changes"},
     "stop": {"room", "target", "message", "task", "request"},
     "rooms": set(),
     "invite": {"room", "target"},
@@ -16,7 +21,7 @@ OPERATIONS = {
     "dispatch": {"room", "target", "role", "requirements", "context", "required_harness"},
     "send": {"room", "task", "target", "kind", "reply_to", "text"},
     "decision": {"room", "task", "text", "target"},
-    "deliver": {"room", "task", "outcome", "text", "artifacts", "verified"},
+    "deliver": {"room", "task", "outcome", "text", "artifacts", "verified", "turn_key"},
 }
 ROOM_OPERATIONS = {"room", "dispatch", "send", "decision", "deliver"}
 
@@ -43,6 +48,7 @@ def invoke(request, project, sender, operation, args):
         args["path"] = project
     if operation == "create-room":
         args.update(owner=sender, owner_project=project)
-    if operation in {"dispatch", "send", "decision", "deliver", "rooms", "invite", "post", "history", "search"}:
+    if operation in {"dispatch", "send", "decision", "deliver", "rooms", "invite", "post", "history", "search",
+                     "arrange", "plan", "submit-plan", "finish-plan", "revise-step"}:
         args["sender"] = sender
     return request(operation, args)

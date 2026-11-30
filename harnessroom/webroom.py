@@ -93,6 +93,10 @@ class WebRoom:
             return self.bridge.create_room(args['name'], args.get('goal', ''), args['owner'], project)
         room = args['room']
         owner = self.scope(room, space['id'])
+        if name == 'arrange':
+            return self.bridge.planner.arrange(room, args.get('sender', owner), args['goal'], args['request'])
+        if name == 'revise-step':
+            return self.bridge.planner.revise(room, args['plan'], args['key'], args['changes'])
         if name == 'stop':
             target = args.get('target')
             if args.get('task'):
@@ -179,7 +183,8 @@ class WebRoom:
                 g.stopped,w.message IS NOT NULL AS web_input,w.reply,w.error AS reply_error FROM deliveries d JOIN messages m ON m.id=d.message
                 LEFT JOIN generation_receipts g USING(message,target)
                 LEFT JOIN web_turns w USING(message,target) WHERE m.room=? AND m.sequence>=?""", (room, first))]
-            return dict(members=members, tasks=tasks, messages=messages, more=len(rows) > 50, states=states)
+            return dict(members=members, tasks=tasks, plans=self.bridge.planner.snapshot(db, room),
+                        messages=messages, more=len(rows) > 50, states=states)
 
     def relations(self, room, pair=None):
         with self.bridge.connection() as db:
