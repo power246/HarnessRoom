@@ -2,7 +2,6 @@
 import hashlib
 import json
 import time
-from pathlib import Path
 from uuid import UUID
 
 from .adapters import RetryLater
@@ -36,38 +35,64 @@ class WebRoom:
             db.executescript(SCHEMA)
             db.execute("UPDATE deliveries SET status='uncertain', error='请在原会话核对是否送达' WHERE status='submitting'")
 
-    def project(self):
-        if not self.bridge.allowed_project:
-            raise ValueError("请先在本机配置中填写 allow_project，再打开网页。")
-        return str(self.bridge.allowed_project)
-
-    def rooms(self):
-        project = Path(self.project())
+    def rooms(self, workspace=None):
+        space = self.bridge.workspaces.get(workspace)
         with self.bridge.connection() as db:
-            rows = db.execute("""SELECT r.*,m.project AS directory FROM rooms r JOIN members m
-                ON m.room=r.id AND m.address=r.owner ORDER BY r.rowid DESC""")
-            return [{k: row[k] for k in ('id', 'project', 'goal', 'owner')} for row in rows
-                    if Path(row['directory']).resolve() == project]
+            return [dict(r) for r in db.execute("""SELECT r.* FROM rooms r JOIN room_workspaces w
+                    ON w.room=r.id WHERE w.workspace=? ORDER BY r.rowid DESC""", (space["id"],))]
 
-    def scope(self, room):
+    def scope(self, room, workspace=None):
+        space = self.bridge.workspaces.get(workspace)
         with self.bridge.connection() as db:
-            row = db.execute("""SELECT m.project,r.owner FROM rooms r JOIN members m ON m.room=r.id AND m.address=r.owner
-                WHERE r.id=?""", (room,)).fetchone()
-            if not row or Path(row['project']).resolve() != Path(self.project()):
+            row = db.execute("""SELECT r.owner FROM rooms r JOIN room_workspaces w ON w.room=r.id
+                             WHERE r.id=? AND w.workspace=?""", (room, space["id"])).fetchone()
+            if not row:
                 raise ValueError("当前项目里没有这个房间。")
             return row['owner']
 
     def operate(self, name, args):
+        catalog = self.bridge.workspaces
+        if name == 'workspaces':
+            return {'items': catalog.all(), 'default': catalog.default, 'hosts': list(self.bridge.adapters)}
+        if name == 'register':
+            return catalog.register(args['path'], args.get('name', ''))
+        if name == 'directories':
+            return self.bridge._native(args['harness'], 'projects')
+        if name == 'group-chat':
+            host, session = args['address'].split(':', 1)
+            self.bridge._adapter(host)
+            return catalog.assist(host, session)
+        space = catalog.get(args.get('workspace'))
+        project = space['path']
+        if name == 'connections':
+            return catalog.connections(space['id'])
+        if name == 'connect-host':
+            return catalog.connect(space, args['harness'], args.get('native_id'))
+        if name == 'new-chat':
+            return catalog.create_chat(space, args['harness'], args['title'], args['request'])
         if name == 'rooms':
-            return {'rooms': self.rooms(), 'hosts': list(self.bridge.adapters)}
+            return {'rooms': self.rooms(space['id']), 'hosts': list(self.bridge.adapters)}
         if name == 'sessions':
-            return self.bridge.sessions(args['harness'], self.project())
+            return self.bridge.sessions(args['harness'], project)
+        if name == 'group-candidates':
+            if args.get('all_projects'):
+                rows, errors = {}, []
+                for item in catalog.all():
+                    try:
+                        for chat in catalog.candidates(item, args['harness']):
+                            rows.setdefault(chat['address'], {**chat, 'folder': item['path']})
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        errors.append(f"{item['name']} · {exc}")
+                if errors and not rows:
+                    raise ValueError(errors[0])
+                return list(rows.values())
+            return catalog.candidates(space, args['harness'])
         if name == 'create':
             if not args['name'].strip():
                 raise ValueError("请填写房间名。")
-            return self.bridge.create_room(args['name'], args.get('goal', ''), args['owner'], self.project())
+            return self.bridge.create_room(args['name'], args.get('goal', ''), args['owner'], project)
         room = args['room']
-        owner = self.scope(room)
+        owner = self.scope(room, space['id'])
         if name == 'stop':
             target = args.get('target')
             if args.get('task'):
@@ -86,7 +111,7 @@ class WebRoom:
             target = args['target']
             if name == 'invite':
                 self.ensure_user(room)
-                self.bridge.invite(room, USER, target, self.project())
+                self.bridge.invite(room, USER, target, project)
             with self.bridge.connection(write=True) as db:
                 self.bridge._member(db, room, target)
                 if args.get('name', '').strip():
@@ -96,7 +121,7 @@ class WebRoom:
         if name == 'dispatch':
             if USER in (args['sender'], args['target']):
                 raise ValueError("请选择原生助手。")
-            return self.bridge.dispatch(room, args['sender'], args['target'], self.project(), args['role'], args['text'], via_web=True)
+            return self.bridge.dispatch(room, args['sender'], args['target'], project, args['role'], args['text'], via_web=True)
         if name in ('search', 'thread'):
             if name == 'search':
                 return self.bridge.search(room, owner, args['query'], args.get('author'))
@@ -116,7 +141,12 @@ class WebRoom:
 
     def ensure_user(self, room):
         with self.bridge.connection(write=True) as db:
-            db.execute("INSERT OR IGNORE INTO members VALUES (?,?,?,?)", (room, USER, self.project(), "用户"))
+            self._join_user(db, room)
+
+    @staticmethod
+    def _join_user(db, room):
+        db.execute("""INSERT OR IGNORE INTO members SELECT m.room,?,m.project,'用户' FROM members m
+                   JOIN rooms r ON m.room=r.id AND m.address=r.owner WHERE r.id=?""", (USER, room))
 
     def snapshot(self, room, before=None, after=None, visible_from=None):
         with self.bridge.connection() as db:
@@ -190,7 +220,7 @@ class WebRoom:
                     raise ValueError("请选择助手。")
             if parent:
                 self.bridge._one(db, "SELECT id FROM messages WHERE id=? AND room=?", (parent, room), "引用消息不在房间。")
-            db.execute("INSERT OR IGNORE INTO members VALUES (?,?,?,?)", (room, USER, self.project(), "用户"))
+            self._join_user(db, room)
             message = self.bridge._message(db, room, None, USER, targets,
                                            'question' if targets else 'message', text, parent)
             db.execute("INSERT INTO web_requests VALUES (?,?,?)", (request, signature, message['id']))

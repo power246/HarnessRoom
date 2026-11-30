@@ -14,6 +14,7 @@ from pathlib import Path
 from .adapters import RetryLater, Unconfirmed
 from .native_tool import invoke as invoke_native
 from .webroom import WebRoom, USER
+from .workspaces import Workspaces, path_key
 
 
 SCHEMA = """
@@ -80,12 +81,13 @@ class Bridge:
         self.adapters = {adapter.name: adapter for adapter in adapters}
         self.cli_command = tuple(cli_command)
         self.allowed_project = Path(allowed_project).resolve() if allowed_project else None
-        self.native_locks = {name: threading.Lock() for name in self.adapters}
+        self.native_locks = {name: threading.RLock() for name in self.adapters}
         self.wake = threading.Event()
         self.stopping = threading.Event()
         with self.connection() as db:
             db.executescript(SCHEMA)
             db.execute("UPDATE stop_requests SET status='unknown' WHERE status='stopping'")
+        self.workspaces = Workspaces(self)
         self.web = WebRoom(self)
 
     @contextmanager
@@ -114,12 +116,9 @@ class Bridge:
     def projects(self, harness=None):
         names = [harness] if harness else list(self.adapters)
         projects = {name: self._native(name, "projects") for name in names}
-        if self.allowed_project:
-            projects = {
-                name: [item for item in items if Path(item["project"]).resolve() == self.allowed_project]
-                for name, items in projects.items()
-            }
-        return projects
+        allowed = {path_key(w["path"]) for w in self.workspaces.all()}
+        return {name: [item for item in rows if path_key(item["project"]) in allowed]
+                for name, rows in projects.items()}
 
     def sessions(self, harness, project):
         self._check_project(project)
@@ -132,14 +131,12 @@ class Bridge:
         self._check_project(path)
         return {"project": self._native(harness, "create_project", path, label)}
 
-    def create_session(self, harness, project, title):
-        self._check_project(project)
-        session = self._native(harness, "create_session", project, title)
-        return {"address": f"{harness}:{session}", "project": project, "status": "created"}
+    def create_session(self, harness, project, title, request=None):
+        return self.workspaces.create_chat(self.workspaces.folder(project), harness, title,
+                                           request or str(uuid.uuid4()))
 
     def _check_project(self, project):
-        if self.allowed_project and Path(project).resolve() != self.allowed_project:
-            raise ValueError("This bridge is restricted to its configured project directory.")
+        self.workspaces.folder(project)
 
     def _check_session(self, project, address):
         harness, session = address_parts(address)
@@ -165,16 +162,37 @@ class Bridge:
         return self._one(db, "SELECT * FROM tasks WHERE room=? AND id=?", (room, task),
                          f"Task {task} was not found in room {room}.")
 
-    def native_tool(self, sender, operation, arguments):
-        if not self.allowed_project:
-            raise ValueError("Set allow_project in the bridge configuration for host tools.")
+    def native_tool(self, sender, operation, arguments, project=None):
+        harness, session = address_parts(sender)
+        if not isinstance(arguments, dict):
+            raise ValueError("请提供操作参数。")
+        recorded = None
+        if arguments.get("room"):
+            with self.connection() as db:
+                recorded = self._member(db, arguments["room"], sender)["project"]
+        if project:
+            space = self.workspaces.folder(project)
+        elif hasattr(self._adapter(harness), "session_folder"):
+            space = self.workspaces.locate(harness, session)
+        elif recorded:
+            space = self.workspaces.folder(recorded)
+        else:
+            space = self.workspaces.locate(harness, session)
+        if arguments.get("room"):
+            self.web.scope(arguments["room"], space["id"])
 
         def request(name, args):
             if name == "stop":
                 return self.stop_work(**args)
+            if name == "projects":
+                return {h: [r for r in rows if path_key(r["project"]) == path_key(space["path"])]
+                        for h, rows in self.projects(**args).items()}
+            if name == "rooms":
+                allowed = {r["id"] for r in self.web.rooms(space["id"])}
+                return [r for r in self.rooms(**args) if r["id"] in allowed]
             return getattr(self, name.replace("-", "_"))(**args)
 
-        return invoke_native(request, str(self.allowed_project), sender, operation, arguments)
+        return invoke_native(request, space["path"], sender, operation, arguments)
 
     def stop_work(self, room, sender, target, message=None, task=None, request=None):
         if sender == USER or bool(message) == bool(task):
@@ -241,11 +259,12 @@ class Bridge:
         return {k: v for k, v in result.items() if k != "stopped_receipts"}
 
     def create_room(self, project, goal, owner, owner_project):
-        self._check_project(owner_project)
+        space = self.workspaces.folder(owner_project)
         title = self._check_session(owner_project, owner)
         room = {"id": new_id(), "project": project, "goal": goal, "owner": owner}
         with self.connection(write=True) as db:
             db.execute("INSERT INTO rooms VALUES (:id, :project, :goal, :owner)", room)
+            db.execute("INSERT INTO room_workspaces VALUES (?,?)", (room["id"], space["id"]))
             db.execute("INSERT INTO members VALUES (?, ?, ?, ?)", (room["id"], owner, owner_project, title))
         return room
 

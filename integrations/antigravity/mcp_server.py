@@ -17,8 +17,6 @@ def main():
     parser.add_argument("--session", type=UUID, required=True)
     args = parser.parse_args()
     config = read_config(args.config)
-    if not config.get("allow_project"):
-        parser.error("Set allow_project in the HarnessRoom configuration.")
     sender = f"antigravity:{args.session}"
     serve(config, sender)
 

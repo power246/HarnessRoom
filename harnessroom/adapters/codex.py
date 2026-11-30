@@ -153,13 +153,15 @@ class CodexAdapter:
 
     name = "codex"
 
-    def __init__(self, executable=None, codex_home=None, timeout=30):
+    def __init__(self, executable=None, codex_home=None, timeout=30, trust_group_folder=False):
         self.executable = executable or os.environ.get("CODEX_APP_RUNTIME_CLI_PATH") or shutil.which("codex") or "codex"
         self.codex_home = codex_home
         self.timeout = timeout
         self._lock = threading.Lock()
         self._server = None
         self._new_sessions = {}
+        self.selected_projects = {}
+        self.trust_group_folder = trust_group_folder is True
 
     def _client(self):
         if self._server is None or self._server.ended.is_set():
@@ -218,6 +220,11 @@ class CodexAdapter:
             item["project_id"] for item in self._projects(client)
             if "project_id" in item and self._path(item["path"]) == path
         }
+        selected = self.selected_projects.get(path)
+        if selected and selected not in matches:
+            raise RuntimeError("原先选定的 Codex 项目已更改，请重新连接。")
+        if selected:
+            return selected
         if len(matches) > 1:
             raise RuntimeError(f"Several Codex projects use {path}; choose a unique project in Codex")
         return next(iter(matches), None)
@@ -260,6 +267,9 @@ class CodexAdapter:
             ]
 
     def create_session(self, project, title):
+        return self.create_tracked(project, title, lambda _: None)
+
+    def create_tracked(self, project, title, record):
         path = self._path(project)
         if not path.is_dir():
             raise RuntimeError(f"Codex project folder does not exist: {path}")
@@ -271,11 +281,80 @@ class CodexAdapter:
                 params["projectId"] = project_id
             thread = client.call("thread/start", params)["thread"]
             self._verify_target(thread, path, thread["id"])
+            record(thread["id"])
+            self._new_sessions[thread["id"]] = thread
             if project_id is not None and thread.get("projectId") != project_id:
                 raise RuntimeError("Codex did not associate the new session with the requested project")
             client.call("thread/name/set", {"threadId": thread["id"], "name": title})
             self._new_sessions[thread["id"]] = {**thread, "name": title}
             return thread["id"]
+
+    def session_folder(self, session):
+        with self._lock:
+            thread = self._new_sessions.get(session) or self._client().call(
+                "thread/read", {"threadId": session, "includeTurns": False})["thread"]
+            return str(self._path(thread["cwd"]))
+
+    def rename_session(self, session, title):
+        with self._lock:
+            self._client().call("thread/name/set", {"threadId": session, "name": title})
+            if session in self._new_sessions:
+                self._new_sessions[session]["name"] = title
+
+    def group_session(self, project, session, assist):
+        path = self._path(project)
+        with self._lock:
+            client = self._client()
+            thread = self._new_sessions.get(session) or client.call(
+                "thread/read", {"threadId": session, "includeTurns": False})["thread"]
+            self._verify_target(thread, path, session)
+            target = self._project_id(client, path)
+            try:
+                if not target:
+                    raise ValueError("请先在项目设置里连接 Codex。")
+                if thread.get("projectId") != target:
+                    updated = client.call("thread/metadata/update", {"threadId": session, "projectId": target})["thread"]
+                    self._verify_target(updated, path, session)
+                    if updated.get("projectId") != target:
+                        raise ValueError("Codex 尚未确认项目归属。")
+                    if session in self._new_sessions:
+                        self._new_sessions[session] = {**thread, "projectId": target}
+                listed = any(t["id"] == session for t in self._threads(client, projectId=target)
+                             if t.get("projectId") == target)
+                detail = "Codex 项目已记录归属，桌面待核对。" if listed else "Codex 已接收归属，项目清单尚未列出这条聊天。"
+            except (RuntimeError, ValueError):
+                if not assist:
+                    raise
+                detail = "Codex 服务尚未确认归属。"
+            if not assist:
+                return "native", detail
+            title = thread.get("name")
+            if not title or any(t["id"] != session and t.get("name") == title
+                                for t in self._threads(client, searchTerm=title)):
+                raise ValueError("桌面上无法凭名称唯一辨认这条聊天，请先给它一个独有的名称。")
+            label = next((r["label"] for r in self._projects(client) if r.get("project_id") == target), path.name)
+        if os.name != "nt":
+            raise ValueError("当前系统没有可调用的 Codex 桌面归组入口。")
+        runner = shutil.which("pwsh") or "powershell.exe"
+        try:
+            result = subprocess.run([runner, "-NoProfile", "-NonInteractive", "-STA", "-File",
+                                     str(Path(__file__).with_name("codex-group.ps1"))],
+                                    input=json.dumps({"path": str(path), "label": label, "title": title,
+                                                      "trust": self.trust_group_folder}, ensure_ascii=False),
+                                    capture_output=True, encoding="utf-8", errors="replace", timeout=55,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("等待 Codex 桌面超时，请核对原 App 当前的窗口后重试。") from exc
+        outcome = result.stdout.strip()
+        if outcome == "trust":
+            return "approval", f"Codex 正在询问是否信任文件夹。请在原 App 核对 {path} 并作决定，然后再点「帮我归组」。"
+        if outcome == "grouped":
+            return "grouped", "已在 Codex 桌面目标项目的聊天列表里找到这条原聊天。"
+        issues = {"no-window": "找不到可操作的 Codex 桌面窗口。", "no-chat": "桌面搜索还找不到这条聊天。",
+                  "no-menu": "当前桌面没有提供「移至项目」菜单。", "ambiguous": "桌面菜单中没有唯一的目标项目。",
+                  "folder-unverified": "桌面项目的文件夹无法核实。", "folder-missing": "桌面未确认添加项目。",
+                  "folder-picker": "系统文件夹选择器没有确认目标目录。", "unconfirmed": "已点击移动，桌面列表尚未确认。"}
+        raise ValueError(issues.get(outcome, "当前桌面控件无法完成归组。"))
 
     def _verify_target(self, thread, path, session):
         if thread["id"] != session or self._path(thread["cwd"]) != path:

@@ -33,6 +33,7 @@ class AstrBotAdapter:
         self.credentials_file = Path(credentials_file).expanduser() if credentials_file else None
         self.token_file = Path(token_file).expanduser() if token_file else None
         self._token = None
+        self.selected_projects = {}
 
     @contextmanager
     def _http(self, method, route, body=None, token=None):
@@ -128,6 +129,12 @@ class AstrBotAdapter:
 
     def _find_project(self, path):
         matches = [row for row in self.projects() if self._path(row["project"]) == path]
+        selected = self.selected_projects.get(path)
+        if selected:
+            for row in matches:
+                if row["project_id"] == selected:
+                    return row
+            raise RuntimeError("原先选定的 ChatUI 项目已更改，请重新连接。")
         if len(matches) > 1:
             raise RuntimeError("Several AstrBot ChatUI projects use this directory; keep one mapping.")
         return matches[0] if matches else None
@@ -158,12 +165,42 @@ class AstrBotAdapter:
         ]
 
     def create_session(self, project, title):
+        return self.create_tracked(project, title, lambda _: None)
+
+    def create_tracked(self, project, title, record):
         project_id = quote(self._need_project(project)["project_id"], safe="")
         session = self._request("GET", "/chat/sessions/new?platform_id=webchat")["session_id"]
+        record(session)
         session_uri = quote(session, safe="")
         self._request("PATCH", f"/chat/sessions/{session_uri}", {"display_name": title})
         self._request("POST", f"/chat/projects/{project_id}/sessions/{session_uri}")
         return session
+
+    def session_folder(self, session):
+        details = self.session_details(session, page_size=1)
+        if (details.get("session") or {}).get("platform_id") != "webchat":
+            raise RuntimeError("请选择 ChatUI 的原生聊天。")
+        current = (details.get("project") or {}).get("project_id")
+        if not current:
+            return None
+        for row in self.projects():
+            if row["project_id"] == current:
+                return row["project"]
+        raise ValueError("该聊天的原项目没有可匹配的本机目录。")
+
+    def rename_session(self, session, title):
+        self._request("PATCH", f"/chat/sessions/{quote(session, safe='')}", {"display_name": title})
+
+    def group_session(self, project, session, assist):
+        target = self._need_project(project)["project_id"]
+        if not any(r["session"] == session for r in self.sessions(project)):
+            source = self.session_folder(session)
+            if source and self._path(source) != self._path(project):
+                raise ValueError("聊天的工作目录已改变，请重新选择。")
+            self._request("POST", f"/chat/projects/{quote(target, safe='')}/sessions/{quote(session, safe='')}")
+            if not any(r["session"] == session for r in self.sessions(project)):
+                raise ValueError("ChatUI 项目还没有列出这条聊天。")
+        return "grouped", "已在 ChatUI 的项目聊天列表中找到。"
 
     def session_details(self, session, *, page=1, page_size=100):
         query = urlencode({"page": page, "page_size": page_size})
@@ -235,7 +272,7 @@ class AstrBotAdapter:
         if not any(row["session"] == session for row in self.sessions(project)):
             raise ValueError("这条 AstrBot 聊天不在所选项目里。")
         return self._request("POST", "/plugins/extensions/harnessroom/stop",
-                             {"session": session, "expected": expected})
+                             {"session": session, "expected": expected, "project": str(project)})
 
     def chat_reply(self, project, session, cursor, text):
         if not isinstance(cursor, dict) or not {"user", "checkpoint"} <= cursor.keys():

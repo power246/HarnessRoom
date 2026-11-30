@@ -6,7 +6,7 @@ HarnessRoom 是为个人开发者设计的本地 AI 协作工具。你可以在 
 
 安装 Python 3.11 或更新版本。Python 代码只用标准库。按需要启动并配置参与协作的客户端。
 
-在仓库根目录初始化配置。把 `$project` 设成各端共用的项目文件夹。本地数据将放在 `.harnessroom/`。
+在仓库根目录初始化配置。把 `$project` 设成第一个项目的文件夹。也可以只运行 `python -m harnessroom init`，启动后在网页添加项目。本地数据将放在 `.harnessroom/`。
 
 ```powershell
 $project = (Resolve-Path 'E:\projects\shop').Path
@@ -42,14 +42,29 @@ python -m harnessroom serve
 
 ## 打开房间网页
 
-浏览器打开启动时显示的地址，默认是 [本机 HarnessRoom](http://127.0.0.1:8765/)。首次连接填入本机配置里的 `token`。左栏列出 `allow_project` 对应的房间，点「＋」可以建房。邀请助手时可填分工，之后用「Codex - 页面测试」这样的名字选人。
+浏览器打开启动时显示的地址，默认是 [本机 HarnessRoom](http://127.0.0.1:8765/)。首次连接填入本机配置里的 `token`。在左栏「项目」中切换文件夹，点房间旁的「＋」建房。邀请助手时可填分工，之后用「Codex - 页面测试」这样的名字选人。
 
+- **添加项目**　在左栏的项目下拉框点「＋ 添加项目」，填入本机已有文件夹的完整路径，勾选需要连接的 App。同一文件夹重复添加会打开原来的项目，同名项目会显示完整路径。每个标签页可以单独选项目。
+- **新建聊天**　建房或邀请时选 App，再选「新建聊天」并填写名称。服务在原 App 创建聊天、按项目文件夹归组，并记录原聊天编号。连接中断后，保留已经取得的编号供重试。
+- **已有聊天归组**　打开「项目设置 → 选择已有聊天归组」，选 App、搜索聊天名称，再点「帮我归组」。默认查找所有已登记的项目，也可以先按文件夹筛选。服务重新读取原聊天的实际文件夹，找到匹配项目后尝试归组。浏览列表、切换项目和邀请入房都保留已有聊天的位置。
+- **连接原 App**　在「项目设置」逐端连接或重新检查。有几个原项目使用同一个目录时，选择需要的那一个。Antigravity 要在对应桌面项目中启用 HarnessRoom 的收发程序（Sidecar）。一端离线时仍可使用其他端。
 - **聊天**　直接发送会留一条房间消息。用「@ 选助手」可以同时问几位成员，每位助手在自己的原聊天里收到原文。回到网页就能看到各自的答复。「搜索」可以按关键词和发言人找回原问题。房间只收录从这里发起的问答和成员主动发到房间的消息。
 - **看板**　点「派任务」，选做事的助手和接收结果的助手。点任务卡可看要求、交付结果和关联消息。
 - **停止生成**　点成员名字旁的 ■，或打开任务卡点「停止该助手生成」。这会打断所选聊天当前的回答，包括它正在处理的私聊。任务卡保留，可以继续提问或交付；私聊正文仍留在原 App。
 - **对话关系**　每个圆点代表一个 App。两个 App 的助手在本房间直接发过消息、对方也已收到时，两点之间会出现一条线。点线查看谁对谁说了什么，点圆点查看或修改分工。
 
 DSH 的网页收发需要启用最新的 HarnessRoom 插件。Antigravity 通过项目里负责收发消息的小程序（Sidecar）转达，原聊天会标为系统转达，房间保留提问原文和回答。更新代码后，重新启用对应插件或重启项目的 Sidecar 以加载新版本。Codex 聊天被其他客户端占用时会等待；需要确认的操作请回到 Codex 原聊天处理。
+
+**回到原 App 找聊天**
+
+| App | 可以从哪里打开 |
+| --- | --- |
+| DSH | 展开对应工作区。刚建的空聊天可能要发出第一条消息才出现在侧栏。 |
+| AstrBot | 展开 ChatUI 的项目，点击原聊天名称。 |
+| Codex | 新聊天先交给 Codex 的项目接口。桌面仅在「最近」显示时，点网页的「帮我归组」。Windows 上会查找原聊天、核对项目文件夹并点击桌面的「移至项目」，随后检查目标列表。空聊天可以先发一条消息。同名聊天无法唯一辨认时，先在原 App 改名。 |
+| Antigravity | 展开已启用 Sidecar 的桌面项目。网页会核对项目的原生聊天清单。登记、查找和归组已有聊天都不发起生成。 |
+
+Codex 首次打开文件夹可能询问是否信任。需要让本机以后代点时，在桥配置的 `adapters.codex` 中设置 `"trust_group_folder": true` 并重启服务。仅当你已点「帮我归组」，并且信任提示中的实际目录与目标匹配时才会确认。原 App 隐藏项目路径或需要其他权限时，页面会给出下一步。
 
 **各端的停止范围**
 
@@ -66,7 +81,7 @@ DSH 的网页收发需要启用最新的 HarnessRoom 插件。Antigravity 通过
 
 ### DSH
 
-在桌面的「插件 → 添加插件」中填入 `link:` 加上本仓库 `integrations/dsh` 的绝对路径，例如 `link:E:/tools/HarnessRoom/integrations/dsh`，点「安装」，完成后启用 `dsh-harnessroom`。在插件的详情页可以卸载，再用同一路径安装。它读取当前 DSH 工作目录里的 `.harnessroom/config.json`。如果配置保存在其他位置，可以在 DSH 插件行配置 `configFile`，或在启动 DSH 前设置环境变量 `HARNESSROOM_CONFIG`，值为配置文件的绝对路径。打开的 DSH 项目目录要与 `allow_project` 一致。启用后可以直接调用顶层函数 `harnessroom`。以本地链接安装时，请保留源码目录。
+在桌面的「插件 → 添加插件」中填入 `link:` 加上本仓库 `integrations/dsh` 的绝对路径，例如 `link:E:/tools/HarnessRoom/integrations/dsh`，点「安装」，完成后启用 `dsh-harnessroom`。在插件的详情页可以卸载，再用同一路径安装。它读取当前 DSH 工作目录里的 `.harnessroom/config.json`。如果配置保存在其他位置，可以在 DSH 插件行配置 `configFile`，或在启动 DSH 前设置环境变量 `HARNESSROOM_CONFIG`，值为配置文件的绝对路径。多项目使用同一个桥配置，将每个要用的 DSH 工作目录登记到网页。启用后可以直接调用顶层函数 `harnessroom`。以本地链接安装时，请保留源码目录。
 
 ### Codex
 
@@ -84,7 +99,7 @@ codex mcp get harnessroom
 
 ### AstrBot ChatUI
 
-在 AstrBot 启动环境中设置 `HARNESSROOM_ASTRBOT_CONFIG`，值为桥配置文件的绝对路径。配置中的 `allow_project` 须与 ChatUI 项目的自定义工作目录一致。桥的 `token_file` 指向同一 Dashboard 登录身份的令牌文件，也可以用 `credentials_file` 指向含 `username`、`password` 的本地 JSON 文件。
+在 AstrBot 启动环境中设置 `HARNESSROOM_ASTRBOT_CONFIG`，值为桥配置文件的绝对路径。在网页登记 ChatUI 项目的自定义工作目录。桥的 `token_file` 指向同一 Dashboard 登录身份的令牌文件，也可以用 `credentials_file` 指向含 `username`、`password` 的本地 JSON 文件。
 
 从本仓库根目录打包本地插件，然后在 AstrBot 管理面板的插件页上传生成的 ZIP，安装并启用 **HarnessRoom**。下列命令使用上面已初始化的 `.harnessroom` 目录。
 

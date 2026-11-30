@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id)
 const names = { codex: 'Codex', dsh: 'DSH', astrbot: 'AstrBot', antigravity: 'Antigravity' }
 const user = 'local:user'
 let token = sessionStorage.getItem('harnessroom.token') || ''
+let workspace = sessionStorage.getItem('harnessroom.workspace') || '', workspaces = [], switching = 0
 let rooms = [],
   hosts = [],
   room = null,
@@ -53,7 +54,7 @@ async function api(name, args = {}) {
   const r = await fetch('/ui/' + name, {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify(args),
+    body: JSON.stringify({ workspace, ...args }),
   })
   if (r.status === 401) {
     sessionStorage.removeItem('harnessroom.token')
@@ -105,6 +106,7 @@ function picker(list, labelFn, valueFn) {
 }
 function field(title, control) {
   const node = el('label', title)
+  control.setAttribute('aria-label', title)
   node.append(control)
   return node
 }
@@ -207,14 +209,43 @@ function composeState() {
   sidebar()
 }
 async function connect() {
-  const data = await api('rooms')
+  const data = await api('workspaces')
   sessionStorage.setItem('harnessroom.token', token)
-  rooms = data.rooms
+  workspaces = data.items
   hosts = data.hosts
   $('login').hidden = true
   $('app').hidden = false
-  const wanted = rooms.find((r) => r.id === location.hash.slice(1)) || rooms[0]
-  await openRoom(wanted || null)
+  const params = new URLSearchParams(location.search)
+  const wanted = [params.get('project'), workspace, data.default].find(id => workspaces.some(w => w.id === id))
+  await switchProject(wanted || workspaces[0]?.id || '', location.hash.slice(1))
+}
+async function switchProject(id, preferredRoom) {
+  const rev = ++switching
+  workspace = id
+  sessionStorage.setItem('harnessroom.workspace', id)
+  rooms = []
+  await openRoom(null)
+  if (rev !== switching) return
+  $('workspace').replaceChildren(...workspaces.map(w => {
+    const opt = el('option', workspaces.some(x => x.id !== w.id && x.name === w.name) ? w.name + ' · ' + w.path : w.name)
+    opt.value = w.id
+    opt.title = w.path
+    return opt
+  }))
+  const add = el('option', '＋ 添加项目')
+  add.value = 'add'
+  $('workspace').append(add)
+  $('workspace').value = id || 'add'
+  $('manage-project').textContent = id ? '项目设置' : '添加项目'
+  $('empty').querySelector('h2').textContent = id ? '还没有房间' : '还没有项目'
+  $('first-room').textContent = id ? '新建房间' : '添加项目'
+  $('new-room').disabled = !id
+  sidebar()
+  if (!id) return
+  const data = await api('rooms')
+  if (rev !== switching) return
+  rooms = data.rooms
+  await openRoom(rooms.find(r => r.id === preferredRoom) || rooms[0] || null)
 }
 async function openRoom(next) {
   if (room) drafts.set(room.id, { text: $('body').value, mentions: [...mentions], quote })
@@ -236,7 +267,11 @@ async function openRoom(next) {
   mentions = new Set(d.mentions || [])
   quote = d.quote || null
   $('body').value = d.text || ''
-  if (room) history.replaceState(null, '', '#' + room.id)
+  const url = new URL(location.href)
+  if (workspace) url.searchParams.set('project', workspace)
+  else url.searchParams.delete('project')
+  url.hash = room?.id || ''
+  history.replaceState(null, '', url)
   setView(view)
   composeState()
   $('messages').replaceChildren()
@@ -481,6 +516,11 @@ function nativeSelect(node, create) {
     alias = el('input'),
     title = el('input'),
     goal = el('textarea')
+  const mode = picker(['已有聊天','新建聊天'], x => x, x => x)
+  const newTitle = el('input')
+  const newField = field('聊天名称', newTitle)
+  const existingField = field(create ? '由哪个聊天发起' : '邀请哪个聊天', session)
+  newField.hidden = true
   title.required = true
   session.required = true
   const formFields = create ? [field('房间名', title), field('目标', goal)] : []
@@ -488,8 +528,9 @@ function nativeSelect(node, create) {
   const searchField = field('找聊天', search)
   formFields.push(
     field('选择 App', app),
+    field('聊天', mode),
     searchField,
-    field(create ? '由哪个聊天发起' : '邀请哪个聊天', session),
+    existingField, newField,
   )
   if (!create) formFields.push(field('它负责什么（可选）', alias))
   let version = 0
@@ -510,6 +551,7 @@ function nativeSelect(node, create) {
     options = []
     session.replaceChildren()
     session.disabled = true
+    if (mode.value === '新建聊天') return
     let rows
     try {
       rows = await api('sessions', { harness: app.value })
@@ -533,22 +575,52 @@ function nativeSelect(node, create) {
     searchField.hidden = options.length < 2
     filterSessions()
   }
+  let signature, request
   app.onchange = () => run(load)
+  mode.onchange = () => {
+    const fresh = mode.value === '新建聊天'
+    newField.hidden = !fresh
+    existingField.hidden = fresh
+    newTitle.required = fresh
+    run(load)
+  }
   submitForm(node, formFields, create ? '建房' : '邀请', async () => {
-    if (!session.value) throw Error('请先选择一个原生聊天。')
+    const rev = dialogVersion, currentRoom = room?.id, selectedWorkspace = workspace
+    let address = session.value, notice = ''
+    if (mode.value === '新建聊天') {
+      const title = newTitle.value.trim()
+      const key = JSON.stringify([workspace, app.value, title])
+      if (key !== signature) {
+        signature = key
+        request = sessionStorage.getItem('harnessroom.new:' + key) || crypto.randomUUID()
+        sessionStorage.setItem('harnessroom.new:' + key, request)
+      }
+      const created = await api('new-chat', { harness: app.value, title, request })
+      if (rev !== dialogVersion) return
+      address = created.address
+      if (created.group.status !== 'grouped') notice = created.group.detail + ' 可在项目设置中点「帮我归组」。'
+      if (created.warning) notice = [notice, created.warning].filter(Boolean).join(' ')
+    }
+    if (!address) throw Error('请先选择一个原生聊天。')
     if (create) {
       const added = await api('create', {
         name: title.value.trim(),
         goal: goal.value.trim(),
-        owner: session.value,
+        owner: address,
       })
-      rooms = (await api('rooms')).rooms
+      if (rev !== dialogVersion || workspace !== selectedWorkspace) return
+      const result = await api('rooms')
+      if (rev !== dialogVersion) return
+      rooms = result.rooms
       await openRoom(added)
     } else {
-      await action('invite', { target: session.value, name: alias.value })
+      await api('invite', { room: currentRoom, target: address, name: alias.value })
+      if (rev !== dialogVersion) return
       close()
       await refresh()
     }
+    if (signature) sessionStorage.removeItem('harnessroom.new:' + signature)
+    if (notice && workspace === selectedWorkspace) report(notice)
   })
   run(load)
 }
@@ -745,7 +817,8 @@ $('connect').onsubmit = (e) => {
     $('login-error').textContent = err.message
   })
 }
-for (const id of ['new-room', 'first-room']) $(id).onclick = () => nativeSelect(modal('新建房间'), true)
+for (const id of ['new-room', 'first-room']) $(id).onclick = () =>
+  workspace ? nativeSelect(modal('新建房间'), true) : addProject()
 $('invite').onclick = () => nativeSelect(modal('邀请助手'), false)
 $('assign').onclick = () => run(assign)
 $('search').onclick = showSearch

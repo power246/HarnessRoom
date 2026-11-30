@@ -50,7 +50,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         files = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-                 "/app.css": ("app.css", "text/css")}
+                 "/projects.js": ("projects.js", "text/javascript"), "/app.css": ("app.css", "text/css")}
         asset = files.get(self.path.split("?", 1)[0])
         if not asset:
             self.send_error(404)
@@ -176,7 +176,7 @@ def parser():
     sub = cli.add_subparsers(dest="operation", required=True)
     init = sub.add_parser("init", help="Create local configuration with an authentication token.")
     init.add_argument("--port", type=int, default=8765)
-    init.add_argument("--allow-project", help="Restrict room members to this native project directory.")
+    init.add_argument("--allow-project", help="Register this folder as the initial project.")
     sub.add_parser("serve", help="Start the local bridge and message outbox.")
     sub.add_parser("preferences", help="Read the user's configured assignment preferences.")
     projects = sub.add_parser("projects", help="Find native projects.")

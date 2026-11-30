@@ -73,11 +73,11 @@ class BridgeTest(unittest.TestCase):
         with patch.object(mcp, "call", return_value=[]) as request:
             for thread in (str(uuid4()), str(uuid4())):
                 mcp.invoke(config, None, {**params, "_meta": {"threadId": thread}})
-                request.assert_called_with(config, "rooms", {"sender": f"codex:{thread}"})
+                request.assert_called_with(config, "native-tool", {"sender": f"codex:{thread}", **params["arguments"]})
             with self.assertRaisesRegex(ValueError, "threadId"):
                 mcp.invoke(config, None, params)
             mcp.invoke(config, "antigravity:bound", {**params, "_meta": {"threadId": thread}})
-            request.assert_called_with(config, "rooms", {"sender": "antigravity:bound"})
+            request.assert_called_with(config, "native-tool", {"sender": "antigravity:bound", **params["arguments"]})
 
     def test_stop_checks_initiator_and_recipient_and_keeps_the_task(self):
         self.codex.deliver = Mock(return_value="native-turn")

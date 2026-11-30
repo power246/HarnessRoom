@@ -5,7 +5,7 @@ import sys
 from uuid import UUID
 
 from .__main__ import call
-from .native_tool import OPERATIONS, invoke as invoke_native
+from .native_tool import OPERATIONS
 
 
 PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
@@ -49,8 +49,8 @@ def invoke(config, sender, params):
             raise ValueError("Codex did not supply the native threadId.")
         sender = f"codex:{UUID(thread)}"
     tool_args = params["arguments"]
-    return invoke_native(lambda op, args: call(config, op, args), config["allow_project"],
-                         sender, tool_args["operation"], tool_args["arguments"])
+    return call(config, "native-tool", {"sender": sender, "operation": tool_args["operation"],
+                                        "arguments": tool_args["arguments"]})
 
 
 def dispatch(config, sender, message):

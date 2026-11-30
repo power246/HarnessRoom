@@ -174,9 +174,30 @@ class DshAdapter:
         match = next((row for row in self.projects() if _path_key(row["project"]) == _path_key(candidate)), None)
         if match is not None:
             return match["project"]
-        raise RuntimeError("DSH ingress associates folders when creating a session. Use create-session with this folder.")
+        self._web_chat("/project", candidate, None, None)
+        self._workspace(candidate)
+        return candidate
+
+    def session_folder(self, session):
+        rows, archived = self._registry()
+        matches = [r["path"] for _, r in rows if session in r["sessionIds"] and session not in archived]
+        if len(matches) == 1:
+            return matches[0]
+        raise ValueError("DSH 的工作区清单里没有唯一对应的聊天。")
+
+    def group_session(self, project, session, assist):
+        if _path_key(self.session_folder(session)) != _path_key(project):
+            raise ValueError("DSH 聊天的工作区已改变，请重新选择。")
+        rows = self._projections(session)
+        metadata = _projection(rows, "sessionListMetadata") or {}
+        if not rows or metadata.get("blank"):
+            return "native", "已加入 DSH 工作区。发送第一条消息后，可从桌面侧栏打开。"
+        return "grouped", "已在 DSH 工作区的聊天列表中找到。"
 
     def create_session(self, project, title):
+        return self.create_tracked(project, title, lambda _: None)
+
+    def create_tracked(self, project, title, record):
         directory = Path(project)
         if not directory.is_absolute() or not directory.is_dir():
             raise RuntimeError("DSH session creation requires an existing absolute folder path.")
@@ -184,6 +205,7 @@ class DshAdapter:
             raise RuntimeError("A DSH session title must be one nonempty line.")
         binding = _BINDING_PREFIX + uuid.uuid4().hex
         session = self._inbound(binding, f"ws {directory}", "done")
+        record(session)
         try:
             renamed = self._inbound(binding, f"rename {title}", "done")
         except RuntimeError as exc:
@@ -191,6 +213,11 @@ class DshAdapter:
         if renamed != session:
             raise RuntimeError(f"DSH created session {session} but acknowledged a different session for its title.")
         return session
+
+    def rename_session(self, session, title):
+        binding = self._bindings().get(session)
+        if not binding or self._inbound(binding, f"rename {title}", "done") != session:
+            raise RuntimeError("DSH 尚未确认原聊天的名称。")
 
     def _followup(self, session, text, marker):
         query = urlencode({"umo": "harnessroom:FriendMessage:relay", "sender": _SENDER})

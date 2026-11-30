@@ -6,7 +6,8 @@ import subprocess
 from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener, url2pathname
 from uuid import UUID
 
 from . import RetryLater
@@ -17,8 +18,10 @@ class AntigravityAdapter:
 
     name = "antigravity"
 
-    def __init__(self, agent_home, projects):
+    def __init__(self, agent_home, projects=(), config_dir=None):
         self.agent_home = Path(agent_home).expanduser().resolve()
+        self.config_dir = Path(config_dir) if config_dir else Path.home() / ".gemini" / "config"
+        self.selected_projects = {}
         self._projects = {}
         for row in projects:
             folder = self._path(row["path"])
@@ -33,6 +36,7 @@ class AntigravityAdapter:
                 "project_id": str(UUID(row["project_id"])),
                 "sidecar": sidecar,
             }
+            self.selected_projects[folder] = self._projects[folder]["project_id"]
         self.opener = build_opener(ProxyHandler({}))
 
     @staticmethod
@@ -42,18 +46,72 @@ class AntigravityAdapter:
             raise RuntimeError("Antigravity projects require an absolute working directory")
         return folder.resolve()
 
+    @staticmethod
+    def _uri_folder(uri):
+        parts = urlsplit(uri)
+        if parts.scheme == "file" and parts.netloc in ("", "localhost"):
+            # Desktop URIs may percent-encode the drive colon as well as the folder name.
+            local = re.sub(r"^/([a-z])%3a/", r"/\1:/", parts.path, flags=re.I)
+            path = Path(url2pathname(local))
+            if path.is_absolute():
+                return str(path.resolve())
+
     def _project(self, project):
         folder = self._path(project)
-        try:
-            return self._projects[folder]
-        except KeyError as exc:
-            raise RuntimeError(
-                f"Create or select {folder} in the Antigravity desktop project picker, "
-                "then configure its native project ID and enabled HarnessRoom sidecar."
-            ) from exc
+        rows = [r for r in self.projects() if self._path(r["project"]) == folder]
+        preferred = self.selected_projects.get(folder)
+        if preferred:
+            rows = [r for r in rows if r["project_id"] == preferred]
+        if len(rows) != 1:
+            raise RuntimeError(f"请在 Antigravity 桌面添加或选择文件夹 {folder}，再到项目设置重新连接。")
+        if not rows[0].get("sidecar"):
+            raise RuntimeError("请在 Antigravity 的这个项目中启用 HarnessRoom 收发程序（Sidecar），再点重新检查。")
+        return rows[0]
 
     def projects(self):
-        return [project.copy() for project in self._projects.values()]
+        rows = {(folder, row["project_id"]): row.copy() for folder, row in self._projects.items()}
+        beacons = {}
+        root = self.agent_home / "sidecar_data"
+        for pattern in ("*/data/harnessroom.json", "*/*/data/harnessroom.json"):
+            for beacon in root.glob(pattern):
+                try:
+                    data = json.loads(beacon.read_text(encoding="utf-8-sig"))
+                    beacons[data["project_id"]] = beacon.parent.parent.relative_to(root).as_posix()
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+        for file in (self.config_dir / "projects").glob("*.json"):
+            try:
+                item = json.loads(file.read_text(encoding="utf-8-sig"))
+                key = str(UUID(item["id"]))
+                resources = item.get("projectResources", {}).get("resources", [])
+                for resource in resources:
+                    uri = next((v["folderUri"] for v in resource.values()
+                                if isinstance(v, dict) and v.get("folderUri")), "")
+                    path = self._uri_folder(uri)
+                    if path:
+                        rows.setdefault((Path(path), key), {"project": path, "label": item["name"],
+                                        "project_id": key, "sidecar": beacons.get(key)})
+            except (ValueError, TypeError, KeyError, OSError):
+                continue
+        return list(rows.values())
+
+    def session_folder(self, session):
+        db_path = self.agent_home / "conversation_summaries.db"
+        try:
+            with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                row = db.execute("""SELECT workspace_uris,project_id FROM conversation_summaries
+                                 WHERE conversation_id=? AND parent_conversation_id='' AND NOT killed""",
+                                 (str(UUID(session)),)).fetchone()
+        except sqlite3.Error as exc:
+            raise ValueError("Antigravity 的本机聊天索引尚未就绪，请打开原项目后重试。") from exc
+        if not row:
+            raise ValueError("Antigravity 尚未列出这条聊天。")
+        folders = {self._uri_folder(uri) for uri in json.loads(row[0] or "[]")} - {None}
+        if not folders:
+            folders = {r["project"] for r in self.projects() if r["project_id"] == row[1]}
+        if len(folders) == 1:
+            return folders.pop()
+        raise ValueError("Antigravity 返回了多个工作目录，请在原 App 核对这条聊天使用的文件夹。")
 
     def create_project(self, path, label=None):
         project = self._project(path)
@@ -61,9 +119,20 @@ class AntigravityAdapter:
         return project["project"]
 
     def sessions(self, project):
-        result = self._call(self._project(project), "sessions").get("sessions")
+        target = self._project(project)
+        result = self._call(target, "sessions").get("sessions")
         if not isinstance(result, list):
             raise RuntimeError("Antigravity sidecar returned an invalid session list")
+        if len({r["project"] for r in self.projects() if r["project_id"] == target["project_id"]}) > 1:
+            scoped = []
+            for row in result:
+                try:
+                    match = self._path(self.session_folder(row["session"])) == self._path(project)
+                except ValueError:
+                    continue
+                if match:
+                    scoped.append(row)
+            return scoped
         return result
 
     def _call(self, project, operation, **data):

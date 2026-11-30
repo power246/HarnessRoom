@@ -69,6 +69,13 @@ export function enableWebChat(ctx) {
       const chunks = []
       for await (const chunk of req) chunks.push(chunk)
       const { sessionId, requestId, text, project } = JSON.parse(Buffer.concat(chunks))
+      if (req.url === '/project') {
+        if (typeof project !== 'string' || !path.isAbsolute(project))
+          return json(400, { error: '请选择完整的工作区路径。' })
+        const existing = await ctx.workspaceRegistry.resolveByPath(project)
+        if (!existing) await ctx.workspaceRegistry.create(project)
+        return json(200, { registered: true })
+      }
       const spaces = await ctx.workspaceRegistry.list()
       if (
         !spaces.some(

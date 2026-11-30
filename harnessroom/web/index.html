@@ -6,6 +6,7 @@
     <title>HarnessRoom · 房间</title>
     <link rel="stylesheet" href="/app.css" />
     <script defer src="/app.js"></script>
+    <script defer src="/projects.js"></script>
   </head>
   <body>
     <section id="login" hidden>
@@ -21,6 +22,10 @@
     <div id="app" hidden>
       <aside id="sidebar">
         <div class="brand"><b>H</b>HarnessRoom</div>
+        <div class="section-title">
+          <label for="workspace">项目</label><button id="manage-project">项目设置</button>
+        </div>
+        <select id="workspace" aria-label="切换项目"></select>
         <div class="section-title">
           <h2>房间</h2>
           <button id="new-room" title="新建房间" aria-label="新建房间">＋</button>
