@@ -6,6 +6,7 @@ from graphlib import CycleError, TopologicalSorter
 from uuid import UUID, uuid4, uuid5
 
 from .adapters import RetryLater
+from . import gitwork
 
 
 SCHEMA = """
@@ -44,7 +45,7 @@ class Planner:
         self.lock = threading.RLock()
         self.changed = threading.Event()
         with bridge.connection() as db:
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + gitwork.SCHEMA)
 
     def operate(self, name, args):
         methods = {"arrange": self.arrange, "submit-plan": self.submit, "plan": self.view,
@@ -57,20 +58,26 @@ class Planner:
             raise ValueError("只有发起这份计划的聊天可以操作。")
         return row
 
-    def arrange(self, room, sender, goal, request=None):
+    def arrange(self, room, sender, goal, request=None, branch=None):
         goal = required({"goal": goal}, "goal")
         plan = str(UUID(request)) if request else str(uuid4())
         with self.bridge.connection(write=True) as db:
-            self.bridge._member(db, room, sender)
+            member = self.bridge._member(db, room, sender)
             if sender.partition(":")[0] not in self.bridge.adapters:
                 raise ValueError("请选择协调助手。")
             if db.execute("SELECT 1 FROM plans WHERE id=?", (plan,)).fetchone():
-                if self._plan(db, room, plan, sender)["goal"] != goal:
+                saved = db.execute("SELECT branch FROM git_plans WHERE plan=?", (plan,)).fetchone()
+                if self._plan(db, room, plan, sender)["goal"] != goal or (saved[0] if saved else None) != (branch or None):
                     raise ValueError("提交编号已用于另一个目标。")
                 return {"plan": plan}
             msg = self.bridge._message(db, room, None, sender, [sender], "plan_request", goal)
             db.execute("INSERT INTO plans(id,room,owner,goal,prompt) VALUES (?,?,?,?,?)",
                        (plan, room, sender, goal, msg["id"]))
+            if branch:
+                repo = gitwork.repo_root(member["project"])
+                tip = gitwork.branch_tip(repo, branch)
+                db.execute("INSERT INTO git_plans(plan,repo,branch,base) VALUES (?,?,?,?)",
+                           (plan, str(repo), branch, tip))
             self._bind(db, msg, sender, "submit-plan")
         self.bridge.wake.set()
         return {"plan": plan}
@@ -98,6 +105,10 @@ class Planner:
                 raise ValueError("请从已配置的 App 中选人：" + ", ".join(self.bridge.adapters))
             node.update(hosts=choices, required_harness=required_host, target=target,
                         preferred=n.get("preferred") or "", depends=string_list(n.get("depends", []), "depends"))
+            if n.get("kind", "work") != "work":
+                if n["kind"] not in ("code", "verify", "repair"):
+                    raise ValueError("kind 可选 work、code、verify。")
+                node["kind"] = n["kind"]
             if not isinstance(node["preferred"], str):
                 raise ValueError("preferred 应为原聊天地址。")
             specs[key] = node
@@ -115,6 +126,9 @@ class Planner:
         specs = self._normalize(nodes)
         with self.bridge.connection(write=True) as db:
             self._plan(db, room, plan, sender)
+            if any(s.get("kind") == "repair" for s in specs.values()):
+                raise ValueError("冲突任务由 Git 检测后创建。")
+            self._validate_git_graph(db, plan, specs)
             saved = dict(db.execute("SELECT key,spec FROM plan_steps WHERE plan=?", (plan,)))
             if saved and {k: json.loads(s) for k, s in saved.items()} != specs:
                 raise ValueError("计划已经开始。用 revise-step 调整未派出的任务。")
@@ -126,9 +140,37 @@ class Planner:
         self.changed.set()
         return {"plan": plan, "status": "已开始", "steps": list(specs)}
 
+    @staticmethod
+    def _ancestors(steps, key):
+        found = set()
+        todo = list(steps[key]["depends"])
+        while todo:
+            k = todo.pop()
+            if k not in found:
+                found.add(k)
+                todo.extend(steps[k]["depends"])
+        return found
+
+    def _validate_git_graph(self, db, plan, specs):
+        has_target = db.execute("SELECT 1 FROM git_plans WHERE plan=?", (plan,)).fetchone()
+        code = [k for k, s in specs.items() if s.get("kind") == "code"]
+        checks = [k for k, s in specs.items() if s.get("kind") == "verify"]
+        if not has_target:
+            if code or checks:
+                raise ValueError("发起计划时需要先选择本地交付分支。")
+            return
+        if not code or len(checks) != 1:
+            raise ValueError("请标记至少一项 kind=code 和唯一一项最终 kind=verify 验收。")
+        if any(specs[k].get("kind") == "repair" for s in specs.values() for k in s["depends"]):
+            raise ValueError("冲突修复由 Git 自动安排，请在前置任务里选择原始代码任务。")
+        expected = {k for k, s in specs.items() if k != checks[0] and s.get("kind") != "repair"}
+        if expected - self._ancestors(specs, checks[0]):
+            raise ValueError("最终验收必须直接或间接依赖每项工作。")
+
     def _steps(self, db, plan):
         rows = db.execute("""SELECT s.*,t.target AS worker,t.outcome,t.result,t.verified,t.artifacts,t.status,
-            d.status AS sent,d.error AS send_error FROM plan_steps s LEFT JOIN tasks t ON t.id=s.task
+            d.status AS sent,d.error AS send_error,g.folder,g.base AS git_base,g.revision,g.changes AS changed_files
+            FROM plan_steps s LEFT JOIN tasks t ON t.id=s.task LEFT JOIN git_jobs g ON g.task=t.id
             LEFT JOIN messages m ON m.task=t.id AND m.kind='dispatch'
             LEFT JOIN deliveries d ON d.message=m.id AND d.target=t.target WHERE s.plan=? ORDER BY s.rowid""", (plan,))
         return {r["key"]: {**dict(r), **json.loads(r["spec"])} for r in rows}
@@ -143,7 +185,9 @@ class Planner:
             state = "已汇总" if plan["summary"] else "正在汇总" if plan["final_prompt"] else "执行中" if steps else "正在拆任务"
             prompt = plan["final_prompt"] or plan["prompt"]
             delivery = db.execute("SELECT status,error FROM deliveries WHERE message=?", (prompt,)).fetchone()
-            result.append({**dict(plan), "state": state, "error": delivery["error"] if delivery else None,
+            delivery_git = db.execute("SELECT branch,base,landed,note FROM git_plans WHERE plan=?", (plan["id"],)).fetchone()
+            result.append({**dict(plan), "git": dict(delivery_git) if delivery_git else None,
+                           "state": state, "error": delivery["error"] if delivery else None,
                            "steps": list(steps.values())})
         return result
 
@@ -161,6 +205,16 @@ class Planner:
             p = self._plan(db, room, plan, sender)
             steps = self._steps(db, plan)
             step = steps.get(key)
+            if (step and step.get("kind") == "code" and step["outcome"] == "complete" and not p["final_prompt"]
+                    and not db.execute("SELECT landed FROM git_plans WHERE plan=?", (plan,)).fetchone()[0]):
+                if changes.keys() != {"requirements"}:
+                    raise ValueError("补交代码请填写新版的 requirements。")
+                update = required(changes, "requirements")
+                new_key = "git-update-" + gitwork.digest([key, step["task"], update])
+                if new_key not in steps:
+                    self._supplement(db, plan, steps, step, new_key, update)
+                self.changed.set()
+                return {"plan": plan, "key": new_key}
             if not step or p["final_prompt"] or step["task"] and step["outcome"] not in {"blocked", "failed", "cancelled"}:
                 raise ValueError("仅能调整尚未派出或已明确失败、受阻、取消的任务。")
             spec = json.loads(step["spec"])
@@ -170,10 +224,32 @@ class Planner:
             if spec["target"] == p["owner"]:
                 raise ValueError("请用另一条聊天接单。")
             specs = self._normalize([spec if k == key else json.loads(s["spec"]) for k, s in steps.items()])
+            self._validate_git_graph(db, plan, specs)
             db.execute("""UPDATE plan_steps SET spec=?,task=NULL,source=NULL,attempt=attempt+(task IS NOT NULL),error=''
-                          WHERE plan=? AND key=?""", (json.dumps(specs[key], ensure_ascii=False), plan, key))
+                          WHERE plan=? AND key=?""", (json.dumps(spec | specs[key], ensure_ascii=False), plan, key))
         self.changed.set()
         return {"plan": plan, "key": key}
+
+    def _supplement(self, db, plan, steps, original, new_key, requirements):
+        old_key = original["key"]
+        spec = json.loads(original["spec"])
+        spec.update(key=new_key, role=spec["role"] + " · 补交", depends=[old_key], requirements=requirements,
+                    preferred=original["worker"])
+        for k, s in steps.items():
+            if old_key not in self._ancestors(steps, k):
+                continue
+            downstream = json.loads(s["spec"])
+            if s.get("kind") == "repair":
+                # The old merge can still receive its original receipt. Fresh inputs get their own repair.
+                if s["outcome"] != "complete":
+                    downstream["retired"] = True
+                    db.execute("UPDATE plan_steps SET spec=? WHERE plan=? AND key=?",
+                               (json.dumps(downstream, ensure_ascii=False), plan, k))
+                continue
+            downstream["depends"] = [new_key if dep == old_key else dep for dep in s["depends"]]
+            db.execute("""UPDATE plan_steps SET spec=?,attempt=attempt+(task IS NOT NULL),task=NULL,
+                          source=NULL,error='' WHERE plan=? AND key=?""", (json.dumps(downstream, ensure_ascii=False), plan, k))
+        db.execute("INSERT INTO plan_steps(plan,key,spec) VALUES (?,?,?)", (plan, new_key, json.dumps(spec, ensure_ascii=False)))
 
     def finish(self, room, sender, plan, text):
         summary = required({"text": text}, "text")
@@ -233,6 +309,11 @@ class Planner:
                         "有合适的已知聊天可填 preferred 地址；只有用户明确指定聊天或 App 时才填 target 或 required_harness。"
                         "无合适聊天系统会自动新建。系统负责派活、邀请和送回结果。提交后结束本轮，收到汇总通知再写最终答复。")
                 operation = "submit-plan"
+                config = db.execute("SELECT branch FROM git_plans WHERE plan=?", (plan["id"],)).fetchone()
+                if config:
+                    text += (f"\n已选择本地交付分支 {config[0]}。所有写代码步骤必须填 kind=code，"
+                             "其他资料步骤用 kind=work。另设唯一最终验收步骤 kind=verify，"
+                             "直接或间接依赖全部步骤。它将拿到确切提交做实际功能检查。遇到 Git 冲突由系统另行派活。")
                 args["nodes"] = [{"key": "A", "role": "填写工作名", "requirements": "填写交付要求",
                                   "reason": "填写选择理由", "hosts": ["填写可用 App"], "depends": []}]
             elif msg["kind"] == "dispatch":
@@ -324,23 +405,118 @@ class Planner:
             for plan in plans:
                 with bridge.connection() as db:
                     steps = self._steps(db, plan["id"])
+                    steps = {k: s for k, s in steps.items() if not s.get("retired")}
                 for step in steps.values():
                     if step["task"] and step["sent"] == "failed" and not step["outcome"]:
                         self._reroute_refused(plan, step)
                 if all(step["outcome"] == "complete" for step in steps.values()):
+                    landing = self._land(plan, steps)
+                    if landing is None:
+                        continue
                     with bridge.connection(write=True) as db:
                         if db.execute("SELECT final_prompt FROM plans WHERE id=?", (plan["id"],)).fetchone()[0]:
                             continue
                         msg = bridge._message(db, plan["room"], None, plan["owner"], [plan["owner"]], "plan_results",
-                                         self._results(db, steps.values()))
+                                         self._results(db, steps.values()) + landing)
                         self._bind(db, msg, plan["owner"], "finish-plan")
                         db.execute("UPDATE plans SET final_prompt=? WHERE id=?", (msg["id"], plan["id"]))
                     bridge.wake.set()
                     continue
                 for step in steps.values():
+                    if step.get("kind") == "verify" and step["outcome"] == "failed":
+                        self._fix_failed_check(plan, step, steps)
+                        continue
                     if step["task"] or step["error"] or any(steps[k]["outcome"] != "complete" for k in step["depends"]):
                         continue
                     self._dispatch_ready(plan, step, steps)
+
+    @staticmethod
+    def _git_instructions(kind, folder, base, incoming):
+        intro = f"本次任务的实际工作目录：{folder}\n起点提交：{base}。原生聊天仍归属原项目。请用本机文件工具在上述完整路径工作。"
+        if kind == "verify":
+            return intro + ("\n请在这个目录实际运行或打开项目验证总目标，保持受检版本干净。通过后用 deliver，"
+                            "revision 填上述完整提交编号，verified 填实际观察。功能错误交 failed，缺少条件或需用户决定交 blocked。")
+        if kind == "repair":
+            intro += f"\nGit 正在合并 {incoming}，冲突文件见交付要求。读取双方及共同起点，按总目标修复，保留双方功能。"
+        return intro + ("\n只在指定工作目录修改。可以自己完成 Git 提交，也可以用 deliver 的 files 列出改好的具体文件"
+                        "（相对于这个工作目录），桥将替你提交这些文件。普通文件位置仍填 artifacts。")
+
+    def _prepare_git(self, plan, step, steps):
+        kind = step.get("kind", "work")
+        if kind == "work":
+            return ()
+        if kind == "repair":
+            return kind, step["merge_dir"], step["merge_base"], step["incoming"]
+        with self.bridge.connection() as db:
+            cfg = dict(db.execute("SELECT * FROM git_plans WHERE plan=?", (plan["id"],)).fetchone())
+        ancestors = self._ancestors(steps, step["key"])
+        writers = [s for k, s in steps.items() if k in ancestors and s.get("kind") == "code"]
+        if any(not s["revision"] for s in writers):
+            raise ValueError("前置代码还没有可用的 Git 提交。")
+        commits = list(dict.fromkeys(s["revision"] for s in writers))
+        commits = [rev for rev in commits if not any(other != rev and gitwork.is_ancestor(cfg["repo"], rev, other)
+                                                      for other in commits)]
+        gate = gitwork.digest([cfg["base"], commits])
+        if any(s.get("gate") == gate and s["outcome"] != "complete" for s in steps.values()):
+            return None
+        folder, base, incoming = gitwork.combine(cfg, commits)
+        if incoming:
+            key = "git-repair-" + gitwork.digest([gate, base, incoming])
+            if key in steps:
+                return None
+            conflicts = list(filter(None, gitwork.unmerged(folder)))
+            writer = next(s for s in writers if s["revision"] == incoming)
+            spec = dict(key=key, role="处理合并冲突", kind="repair", gate=gate, merge_dir=folder,
+                        incoming=incoming, merge_base=base, requirements="解决 Git 冲突：" + "、".join(conflicts)
+                        + "\n保留以下工作：" + "\n".join(s["requirements"] for s in writers),
+                        reason="已拿到双方的改动", hosts=writer["hosts"], preferred=writer["worker"],
+                        required_harness="", target="", depends=[s["key"] for s in writers])
+            with self.bridge.connection(write=True) as db:
+                db.execute("INSERT OR IGNORE INTO plan_steps(plan,key,spec) VALUES (?,?,?)",
+                           (plan["id"], key, json.dumps(spec, ensure_ascii=False)))
+            return None
+        label = kind + "-" + gitwork.digest([step["key"], step["attempt"], base])
+        path = gitwork.managed_tree(cfg["repo"], plan["id"], label, base, kind == "code")
+        return kind, path, base, None
+
+    def _fix_failed_check(self, plan, check, steps):
+        """Keep the failed observation and make it an input to the next revision."""
+        key = "git-fix-" + check["task"]
+        writer = next(s for s in steps.values() if s.get("kind") == "code")
+        fix = dict(key=key, role="修复验收发现的问题", kind="code", hosts=writer["hosts"],
+                   reason="根据本次实际验收结果修复", requirements=f"受检版本 {check['git_base']}\n"
+                   + (check["result"] or "") + "\n" + (check["verified"] or ""),
+                   required_harness="", target="", preferred=writer["worker"], depends=check["depends"])
+        spec = json.loads(check["spec"])
+        spec["depends"] = [*spec["depends"], key]
+        with self.bridge.connection(write=True) as db:
+            db.execute("INSERT OR IGNORE INTO plan_steps(plan,key,spec) VALUES (?,?,?)",
+                       (plan["id"], key, json.dumps(fix, ensure_ascii=False)))
+            db.execute("UPDATE plan_steps SET spec=?,attempt=attempt+1,task=NULL,source=NULL,error='' WHERE task=?",
+                       (json.dumps(spec, ensure_ascii=False), check["task"]))
+
+    def _land(self, plan, steps):
+        with self.bridge.connection() as db:
+            cfg = db.execute("SELECT * FROM git_plans WHERE plan=?", (plan["id"],)).fetchone()
+        if not cfg:
+            return ""
+        check = next(s for s in steps.values() if s.get("kind") == "verify")
+        revision = check["revision"]
+        try:
+            status, result = ("landed", cfg["landed"]) if cfg["landed"] else gitwork.publish(cfg, revision)
+        except (ValueError, OSError) as exc:
+            status, result = "waiting", str(exc)
+        with self.bridge.connection(write=True) as db:
+            if status == "landed":
+                db.execute("UPDATE git_plans SET landed=?,note='' WHERE plan=?", (result, plan["id"]))
+                return f"\n已通过验收并合入本地 {cfg['branch']}：{result}。"
+            if status == "moved":
+                db.execute("UPDATE git_plans SET base=?,note=? WHERE plan=?",
+                           (result, "目标分支已有新提交，正在重新合并和验收。", plan["id"]))
+                db.execute("UPDATE plan_steps SET task=NULL,source=NULL,error='',attempt=attempt+1 WHERE task=?", (check["task"],))
+            elif cfg["note"] != result:
+                db.execute("UPDATE git_plans SET note=? WHERE plan=?", (result, plan["id"]))
+        return None
 
     def _reroute_refused(self, plan, step):
         bridge = self.bridge
@@ -366,6 +542,14 @@ class Planner:
                 JOIN tasks t ON t.id=a.task WHERE a.plan=? AND a.key=? AND t.status='not_sent'""",
                 (plan["id"], step["key"]))}
         available = [h for h in step["hosts"] if h not in rejected]
+        try:
+            job = self._prepare_git(plan, step, steps)
+        except (ValueError, RuntimeError, OSError) as exc:
+            with bridge.connection(write=True) as db:
+                db.execute("UPDATE plan_steps SET error=? WHERE plan=? AND key=?", (str(exc), plan["id"], step["key"]))
+            return
+        if job is None:
+            return
         for host in available:
             try:
                 chosen = self._select(plan, step, host, plan["project"])
@@ -380,10 +564,14 @@ class Planner:
                         return
                     task = uuid4().hex
                     context = self._results(db, [steps[k] for k in step["depends"]])
+                    if job:
+                        context += "\n" + self._git_instructions(*job)
                     msg = bridge._dispatch(db, plan["room"], task, plan["owner"], addr, plan["project"],
                                            title, step["role"], step["requirements"], context)
                     self._bind(db, msg, addr, "deliver")
                     db.execute("INSERT INTO plan_attempts VALUES (?,?,?,?)", (task, plan["id"], step["key"], step["attempt"]))
+                    if job:
+                        db.execute("INSERT INTO git_jobs(task,kind,folder,base,incoming) VALUES (?,?,?,?,?)", (task, *job))
                     db.execute("UPDATE plan_steps SET task=?,source=? WHERE plan=? AND key=?",
                                (task, source, plan["id"], step["key"]))
                 bridge.wake.set()

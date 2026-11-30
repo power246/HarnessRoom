@@ -260,6 +260,8 @@ def parser():
             action.add_argument("--outcome", choices=("complete", "blocked", "failed", "cancelled"), required=True)
             action.add_argument("--artifact", dest="artifacts", action="append", default=[])
             action.add_argument("--verified", default="")
+            action.add_argument("--file", dest="files", action="append", help="Changed file in the assigned Git worktree.")
+            action.add_argument("--revision", help="Exact commit verified in the assigned Git worktree.")
     retry = sub.add_parser("retry", help="Retry a failed or waiting native delivery.")
     retry.add_argument("message")
     return cli

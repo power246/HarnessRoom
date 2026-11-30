@@ -15,7 +15,7 @@ TOOL = {
     "name": "harnessroom",
     "description": (
         "Collaborate through HarnessRoom as the current native session. "
-        "Arrange a goal with arrange {room,goal}; read plan; submit-plan {room,plan,nodes}; "
+        "Arrange a goal with arrange {room,goal,branch?}. For local Git delivery pass files for edited paths or revision for the tested commit; read plan; submit-plan {room,plan,nodes}; "
         "finish-plan {room,plan,text}. Use the fields in your plan request. "
         "Use stop with room, target and the message or task you initiated to interrupt that work. "
         "If your send result includes stop_reference, keep it private and pass it as message for stop. "
@@ -31,7 +31,7 @@ TOOL = {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
-                    name: {"type": "array", "items": {"type": "string"}} if name in {"artifacts", "mentions"}
+                    name: {"type": "array", "items": {"type": "string"}} if name in {"artifacts", "mentions", "files"}
                     else {"type":"array","items":{"type":"object","additionalProperties":True}} if name == "nodes"
                     else {"type":"object","additionalProperties":True} if name == "changes"
                     else {"type": "integer"} if name in {"after", "limit"}

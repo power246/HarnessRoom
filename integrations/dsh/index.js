@@ -10,7 +10,7 @@ export function apply(ctx, options = {}) {
   ctx.tools.register({
     name: 'harnessroom',
     description: 'Use HarnessRoom as this DSH session. List joined rooms with rooms and {}. '
-      + 'Arrange a goal with arrange {room,goal}; submit-plan {room,plan,nodes}; finish-plan {room,plan,text}. '
+      + 'Arrange a goal with arrange {room,goal,branch?}. For local Git delivery pass files for edited paths or revision for the tested commit; submit-plan {room,plan,nodes}; finish-plan {room,plan,text}. '
       + 'Stop your own work with stop {room, target, message or task}. Read history with {room}, search with {room, query}, invite with {room, target}, '
       + 'or post with {room, text, mentions?, reply_to?}. Addresses come from room members or sessions.',
     parameters: {

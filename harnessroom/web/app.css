@@ -530,3 +530,4 @@ dialog::backdrop {
 .project-host-line strong { flex: 1; }
 .folder-path { overflow-wrap: anywhere; }
 #dialog-body details select { max-width: 100%; }
+#dialog-body pre { max-width: 100%; overflow-x: auto; }

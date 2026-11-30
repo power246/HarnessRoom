@@ -5,6 +5,7 @@ import time
 from uuid import UUID
 
 from .adapters import RetryLater
+from . import gitwork
 
 USER = "local:user"
 SCHEMA = """
@@ -64,6 +65,8 @@ class WebRoom:
             return catalog.assist(host, session)
         space = catalog.get(args.get('workspace'))
         project = space['path']
+        if name == 'branches':
+            return gitwork.branches(project)
         if name == 'connections':
             return catalog.connections(space['id'])
         if name == 'connect-host':
@@ -93,8 +96,13 @@ class WebRoom:
             return self.bridge.create_room(args['name'], args.get('goal', ''), args['owner'], project)
         room = args['room']
         owner = self.scope(room, space['id'])
+        if name == 'changes':
+            with self.bridge.connection() as db:
+                row = self.bridge._one(db, """SELECT g.base,g.revision FROM git_jobs g JOIN tasks t ON t.id=g.task
+                    WHERE g.task=? AND t.room=? AND g.revision IS NOT NULL""", (args['task'], room), "找不到代码交付。")
+            return gitwork.output(project, 'diff', '--no-ext-diff', '--no-textconv', row['base'], row['revision'])
         if name == 'arrange':
-            return self.bridge.planner.arrange(room, args.get('sender', owner), args['goal'], args['request'])
+            return self.bridge.planner.arrange(room, args.get('sender', owner), args['goal'], args['request'], args.get('branch'))
         if name == 'revise-step':
             return self.bridge.planner.revise(room, args['plan'], args['key'], args['changes'])
         if name == 'stop':

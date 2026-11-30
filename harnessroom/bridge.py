@@ -16,6 +16,7 @@ from .native_tool import invoke as invoke_native
 from .webroom import WebRoom, USER
 from .workspaces import Workspaces, path_key
 from .planning import Planner
+from . import gitwork
 
 
 SCHEMA = """
@@ -498,7 +499,7 @@ class Bridge:
             db.execute("INSERT INTO decisions VALUES (:id, :room, :task, :sender, :target, :body)", decision)
         return decision
 
-    def deliver(self, room, task, sender, outcome, text, artifacts=(), verified=""):
+    def deliver(self, room, task, sender, outcome, text, artifacts=(), verified="", files=None, revision=None):
         if outcome not in ("complete", "blocked", "failed", "cancelled"):
             raise ValueError("Outcome must be complete, blocked, failed, or cancelled.")
         artifact_json = json.dumps(list(artifacts), ensure_ascii=False)
@@ -517,7 +518,10 @@ class Bridge:
                     db, "SELECT message AS id, status FROM deliveries WHERE message=?", (item["delivery"],),
                     "Task delivery was not found.",
                 )
-                return {"message": message["id"], "target": item["sender"], "status": message["status"]}
+                return {"message": message["id"], "target": item["sender"], "status": message["status"],
+                        **gitwork.receipt(db, task, revision)}
+            gitwork.complete(db, task, outcome, verified, files, revision)
+            receipt = gitwork.receipt(db, task, revision)
             message = self._message(db, room, task, sender, [item["sender"]], "delivery", text)
             db.execute(
                 """UPDATE tasks SET outcome=?, result=?, artifacts=?, verified=?,
@@ -526,7 +530,7 @@ class Bridge:
             )
         self.wake.set()
         self.planner.changed.set()
-        return {"message": message["id"], "target": message["target"], "status": message["status"]}
+        return {"message": message["id"], "target": message["target"], "status": message["status"], **receipt}
 
     def retry(self, message, target=None):
         with self.connection(write=True) as db:

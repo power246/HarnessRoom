@@ -11,7 +11,7 @@ from astrbot.api.star import Context, Star
 
 
 OPERATIONS = {
-    "arrange": {"room","goal","request"},
+    "arrange": {"room","goal","request","branch"},
     "plan": {"room","plan"},
     "submit-plan": {"room","plan","nodes","turn_key"},
     "finish-plan": {"room","plan","text","turn_key"},
@@ -31,7 +31,7 @@ OPERATIONS = {
     "dispatch": {"room", "target", "role", "requirements", "context", "required_harness"},
     "send": {"room", "task", "target", "kind", "reply_to", "text"},
     "decision": {"room", "task", "text", "target"},
-    "deliver": {"room", "task", "outcome", "text", "artifacts", "verified", "turn_key"},
+    "deliver": {"room", "task", "outcome", "text", "artifacts", "verified", "files", "revision", "turn_key"},
 }
 
 
@@ -110,7 +110,7 @@ class HarnessRoomPlugin(Star):
         """Read a room, send messages, record decisions, or deliver through HarnessRoom.
 
         Args:
-            operation(string): arrange, plan, submit-plan, finish-plan, revise-step, projects, sessions, create-project, create-session, create-room, rooms, room, invite, post, history, search, dispatch, send, decision, deliver, or stop. Use arrange with room and goal, submit-plan with room, plan and nodes, finish-plan with room, plan and text.
+            operation(string): arrange, plan, submit-plan, finish-plan, revise-step, projects, sessions, create-project, create-session, create-room, rooms, room, invite, post, history, search, dispatch, send, decision, deliver, or stop. Use optional branch on arrange for local Git delivery, files on deliver for edited paths and revision for the tested commit. Use arrange with room and goal, submit-plan with room, plan and nodes, finish-plan with room, plan and text.
             arguments(object): HarnessRoom operation parameters. Include room and task IDs when relevant. The current WebChat session supplies its own identity and project.
         """
         try:

@@ -1,7 +1,7 @@
 """Operations available to host tools with a native session identity."""
 
 OPERATIONS = {
-    "arrange": {"room","goal","request"},
+    "arrange": {"room","goal","request","branch"},
     "plan": {"room","plan"},
     "submit-plan": {"room","plan","nodes","turn_key"},
     "finish-plan": {"room","plan","text","turn_key"},
@@ -21,7 +21,7 @@ OPERATIONS = {
     "dispatch": {"room", "target", "role", "requirements", "context", "required_harness"},
     "send": {"room", "task", "target", "kind", "reply_to", "text"},
     "decision": {"room", "task", "text", "target"},
-    "deliver": {"room", "task", "outcome", "text", "artifacts", "verified", "turn_key"},
+    "deliver": {"room", "task", "outcome", "text", "artifacts", "verified", "files", "revision", "turn_key"},
 }
 ROOM_OPERATIONS = {"room", "dispatch", "send", "decision", "deliver"}
 

@@ -457,10 +457,12 @@ function renderBoard() {
 function planCard(p) {
   const card = el('section', undefined, 'plan-card')
   card.append(el('h2', p.goal), el('span', p.error || p.state, 'meta'))
+  if (p.git) card.append(el('p', p.git.note || (p.git.landed ? '已合入 ' : '交付到 ') + p.git.branch +
+    (p.git.landed ? ' · ' + p.git.landed.slice(0, 10) : ''), 'meta'))
   if (p.summary) card.append(el('p', p.summary))
   for (const s of p.steps) {
     const waiting = s.waiting.map(k => p.steps.find(n => n.key === k).role)
-    const status = s.error || s.send_error || outcomes[s.outcome] || (s.task ? (s.sent === 'sent' ? '已送达' : '等待送达')
+    const status = (s.retired && '已换用新版') || s.error || s.send_error || outcomes[s.outcome] || (s.task ? (s.sent === 'sent' ? '已送达' : '等待送达')
       : waiting.length ? '等' + waiting.join('、') : s.source || (s.target ? '等指定助手' : '正在安排'))
     const row = button('', () => showPlanStep(p, s), 'card')
     row.append(el('b', s.role), el('span', s.worker ? memberName(s.worker) : s.hosts.map(h => names[h] || h).join(' / '), 'meta'),
@@ -473,12 +475,34 @@ function planCard(p) {
 function showPlanStep(p, s) {
   const body = modal(s.role)
   body.append(el('p', s.requirements), el('p', [s.reason, s.source].filter(Boolean).join(' · '), 'meta'))
+  if (s.folder) body.append(el('p', s.folder, 'meta'))
+  if (s.revision) body.append(el('p', s.revision, 'meta'))
+  if (s.changed_files) {
+    const changes = el('details')
+    changes.append(el('summary', '查看改动'), el('pre', s.changed_files))
+    changes.append(button('查看差异', async () => {
+      const diff = await action('changes', {task:s.task})
+      modal('代码差异').append(el('pre', diff))
+    }))
+    body.append(changes)
+  }
   for (const k of s.depends) {
     const parent = p.steps.find(x => x.key === k)
     body.append(button('前置 · ' + parent.role, () => showPlanStep(p, parent)))
   }
   const assigned = snapshot.tasks.find(t => t.id === s.task)
   if (assigned) body.append(button('查看交付与消息', () => taskDetail(assigned)))
+  if (s.kind === 'code' && s.outcome === 'complete' && !p.final_prompt && !p.git?.landed) {
+    body.append(button('补交新版', () => {
+      const form = modal('补交新版'), requirements = el('textarea')
+      requirements.required = true
+      submitForm(form, [field('还要改什么', requirements)], '安排补交', async () => {
+        await action('revise-step', {plan:p.id, key:s.key, changes:{requirements:requirements.value}})
+        close()
+        await refresh()
+      })
+    }))
+  }
   if (s.error || s.send_error) body.append(el('p', s.error || s.send_error, 'error'))
   if (!s.task || ['blocked','failed','cancelled'].includes(s.outcome)) {
     const candidates = (snapshot.members || []).filter(m => m.address !== p.owner && m.address !== user &&
@@ -502,14 +526,18 @@ function showPlanStep(p, s) {
   }
 }
 
-function arrange() {
+async function arrange() {
   const body = modal('安排任务'), goal = el('textarea')
   const who = picker(snapshot.members.filter(m => m.address !== user), m => memberName(m.address), m => m.address)
   who.value = room.owner
   goal.required = true
+  const branches = await action('branches')
+  const target = picker(['', ...branches], name => name || '仅交付任务结果', name => name)
+  const fields = [field('总目标', goal), field('协调助手', who)]
+  if (branches.length) fields.push(field('合入本地分支', target))
   const request = crypto.randomUUID()
-  submitForm(body, [field('总目标', goal), field('协调助手', who)], '开始安排', async () => {
-    await action('arrange', {goal:goal.value, sender:who.value, request})
+  submitForm(body, fields, '开始安排', async () => {
+    await action('arrange', {goal:goal.value, sender:who.value, request, branch:target.value})
     close()
     await refresh()
   })
@@ -526,10 +554,14 @@ function taskDetail(t) {
     ['补充说明', t.context],
     ['结果', outcomes[t.outcome]],
     ['答复', t.result],
-    ['成果位置', (t.artifacts || []).join('\n')],
     ['怎么验证的', t.verified],
   ])
     if (v) dl.append(el('dt', k), el('dd', v))
+  for (const path of t.artifacts || []) {
+    const entry = el('dd', path)
+    entry.append(button('复制路径', () => navigator.clipboard.writeText(path)))
+    dl.append(el('dt', '成果位置'), entry)
+  }
   node.append(
     dl,
     stopButton(t.target, t.id),
